@@ -1,0 +1,40 @@
+{
+  "skills": {
+    "car-controller": {
+      "commit": "caddcb736b839883239f3d588a7add7c0b78f6b4",
+      "computedHash": "b7f830ca7aae2b1843e991b77b585f246d2b72806ad18d8b56fb4da0fb60b8b2",
+      "skillPath": "skills/car-controller/SKILL.md",
+      "source": "josazar/skill-endless-scene",
+      "sourceType": "github"
+    },
+    "endless-scene": {
+      "commit": "caddcb736b839883239f3d588a7add7c0b78f6b4",
+      "computedHash": "14671013a4ee248333ba197db3d1d3d6f4c98579d7f4edd61e3c5c0d726434c4",
+      "skillPath": "skills/endless-scene/SKILL.md",
+      "source": "josazar/skill-endless-scene",
+      "sourceType": "github"
+    },
+    "meadow": {
+      "commit": "caddcb736b839883239f3d588a7add7c0b78f6b4",
+      "computedHash": "84ac70dcf8668540c791cb00ba27c0cc31d2a14644a439d45fa197468a0ca3a0",
+      "skillPath": "skills/meadow/SKILL.md",
+      "source": "josazar/skill-endless-scene",
+      "sourceType": "github"
+    },
+    "procedural-props": {
+      "commit": "caddcb736b839883239f3d588a7add7c0b78f6b4",
+      "computedHash": "ea9765ad1a6e49d39d80620ddbc7b6b046d9651d68844a8db47886ae1ef26512",
+      "skillPath": "skills/procedural-props/SKILL.md",
+      "source": "josazar/skill-endless-scene",
+      "sourceType": "github"
+    },
+    "scene-director": {
+      "commit": "caddcb736b839883239f3d588a7add7c0b78f6b4",
+      "computedHash": "79c97ea5a87351f9733691fb0c9b865d9b809fbff423f4f2b9060903b3a81e5d",
+      "skillPath": "skills/scene-director/SKILL.md",
+      "source": "josazar/skill-endless-scene",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

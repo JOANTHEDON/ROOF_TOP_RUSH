@@ -1,0 +1,187 @@
+{
+ "_note": "Horse, withers 1.60 m, prepared with prep.py (hooves on z = 0, +x forward, +y = the left side). x, z in metres, measured on legviews.py renders. Lower leg joints are given per side; buried joints (hip, stifle, shoulder) symmetric. Tail: 6 bones on the hair centreline measured per 4 cm of height (the hair hangs at x -0.95..-1.0 from the dock at z 1.19 to 0.27).",
+ "xz": {
+  "Root": [
+   -0.15,
+   1.12
+  ],
+  "Back": [
+   -0.15,
+   1.12
+  ],
+  "Pelvis": [
+   -0.6,
+   1.17
+  ],
+  "Chest": [
+   -0.15,
+   1.12
+  ],
+  "Neck1": [
+   0.38,
+   1.28
+  ],
+  "Neck2": [
+   0.62,
+   1.55
+  ],
+  "Head": [
+   0.8,
+   1.73
+  ],
+  "HeadEnd": [
+   1.06,
+   1.4
+  ],
+  "ScapR": [
+   0.24,
+   1.4
+  ],
+  "ShoulderR": [
+   0.53,
+   1.0
+  ],
+  "ElbowR": [
+   0.39,
+   0.775
+  ],
+  "CarpusR": [
+   0.48,
+   0.47
+  ],
+  "FFetlockR": [
+   0.49,
+   0.18
+  ],
+  "FCoffinR": [
+   0.57,
+   0.08
+  ],
+  "FToeR": [
+   0.66,
+   0.0
+  ],
+  "ScapL": [
+   0.24,
+   1.4
+  ],
+  "ShoulderL": [
+   0.51,
+   1.0
+  ],
+  "ElbowL": [
+   0.32,
+   0.78
+  ],
+  "CarpusL": [
+   0.38,
+   0.46
+  ],
+  "FFetlockL": [
+   0.345,
+   0.18
+  ],
+  "FCoffinL": [
+   0.45,
+   0.08
+  ],
+  "FToeL": [
+   0.53,
+   0.0
+  ],
+  "HipR": [
+   -0.74,
+   1.07
+  ],
+  "StifleR": [
+   -0.48,
+   0.8
+  ],
+  "HockR": [
+   -0.77,
+   0.46
+  ],
+  "HFetlockR": [
+   -0.67,
+   0.17
+  ],
+  "HCoffinR": [
+   -0.58,
+   0.08
+  ],
+  "HToeR": [
+   -0.5,
+   0.0
+  ],
+  "HipL": [
+   -0.74,
+   1.07
+  ],
+  "StifleL": [
+   -0.48,
+   0.8
+  ],
+  "HockL": [
+   -0.82,
+   0.46
+  ],
+  "HFetlockL": [
+   -0.805,
+   0.16
+  ],
+  "HCoffinL": [
+   -0.72,
+   0.08
+  ],
+  "HToeL": [
+   -0.65,
+   0.0
+  ],
+  "Tail1": [
+   -0.9,
+   1.2
+  ],
+  "Tail2": [
+   -0.95,
+   1.04
+  ],
+  "Tail3": [
+   -0.97,
+   0.88
+  ],
+  "Tail4": [
+   -0.98,
+   0.72
+  ],
+  "Tail5": [
+   -0.98,
+   0.56
+  ],
+  "Tail6": [
+   -0.98,
+   0.41
+  ],
+  "TailEnd": [
+   -0.99,
+   0.26
+  ]
+ },
+ "fixed_y": {
+  "Scap": 0.15,
+  "Shoulder": 0.19,
+  "Elbow": 0.17,
+  "Hip": 0.17,
+  "Stifle": 0.19
+ },
+ "fit": [
+  "Elbow",
+  "Carpus",
+  "FFetlock",
+  "FCoffin",
+  "FToe",
+  "Hock",
+  "HFetlock",
+  "HCoffin",
+  "HToe"
+ ]
+}

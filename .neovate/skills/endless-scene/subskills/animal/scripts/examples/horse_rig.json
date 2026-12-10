@@ -1,0 +1,426 @@
+{
+"joints": {
+"Root": [
+-0.15,
+1.12,
+-0.0
+],
+"Back": [
+-0.15,
+1.12,
+-0.0
+],
+"Pelvis": [
+-0.6,
+1.17,
+-0.0
+],
+"Chest": [
+-0.15,
+1.12,
+-0.0
+],
+"Neck1": [
+0.38,
+1.28,
+-0.0
+],
+"Neck2": [
+0.62,
+1.55,
+-0.0
+],
+"Head": [
+0.8,
+1.73,
+-0.0
+],
+"HeadEnd": [
+1.06,
+1.4,
+-0.0
+],
+"ScapR": [
+0.24,
+1.4,
+0.15
+],
+"ShoulderR": [
+0.53,
+1.0,
+0.19
+],
+"ElbowR": [
+0.39,
+0.775,
+0.17
+],
+"CarpusR": [
+0.48,
+0.47,
+0.1831
+],
+"FFetlockR": [
+0.49,
+0.18,
+0.1374
+],
+"FCoffinR": [
+0.57,
+0.08,
+0.1487
+],
+"FToeR": [
+0.66,
+0.0,
+0.1573
+],
+"ScapL": [
+0.24,
+1.4,
+-0.15
+],
+"ShoulderL": [
+0.51,
+1.0,
+-0.19
+],
+"ElbowL": [
+0.32,
+0.78,
+-0.17
+],
+"CarpusL": [
+0.38,
+0.46,
+-0.183
+],
+"FFetlockL": [
+0.345,
+0.18,
+-0.1465
+],
+"FCoffinL": [
+0.45,
+0.08,
+-0.1583
+],
+"FToeL": [
+0.53,
+0.0,
+-0.1701
+],
+"HipR": [
+-0.74,
+1.07,
+0.17
+],
+"StifleR": [
+-0.48,
+0.8,
+0.19
+],
+"HockR": [
+-0.77,
+0.46,
+0.1207
+],
+"HFetlockR": [
+-0.67,
+0.17,
+0.095
+],
+"HCoffinR": [
+-0.58,
+0.08,
+0.1041
+],
+"HToeR": [
+-0.5,
+0.0,
+0.1218
+],
+"HipL": [
+-0.74,
+1.07,
+-0.17
+],
+"StifleL": [
+-0.48,
+0.8,
+-0.19
+],
+"HockL": [
+-0.82,
+0.46,
+-0.1207
+],
+"HFetlockL": [
+-0.805,
+0.16,
+-0.11
+],
+"HCoffinL": [
+-0.72,
+0.08,
+-0.1111
+],
+"HToeL": [
+-0.65,
+0.0,
+-0.1315
+],
+"Tail1": [
+-0.9,
+1.2,
+-0.0
+],
+"Tail2": [
+-0.95,
+1.04,
+-0.0
+],
+"Tail3": [
+-0.97,
+0.88,
+-0.0
+],
+"Tail4": [
+-0.98,
+0.72,
+-0.0
+],
+"Tail5": [
+-0.98,
+0.56,
+-0.0
+],
+"Tail6": [
+-0.98,
+0.41,
+-0.0
+],
+"TailEnd": [
+-0.99,
+0.26,
+-0.0
+]
+},
+"bones": [
+{
+"name": "Root",
+"head": "Root",
+"tail": [
+-0.15,
+1.32,
+0
+],
+"parent": null
+},
+{
+"name": "Back",
+"head": "Back",
+"tail": "Pelvis",
+"parent": "Root"
+},
+{
+"name": "Pelvis",
+"head": "Pelvis",
+"tail": "Tail1",
+"parent": "Back"
+},
+{
+"name": "Chest",
+"head": "Chest",
+"tail": "Neck1",
+"parent": "Root"
+},
+{
+"name": "Neck1",
+"head": "Neck1",
+"tail": "Neck2",
+"parent": "Chest"
+},
+{
+"name": "Neck2",
+"head": "Neck2",
+"tail": "Head",
+"parent": "Neck1"
+},
+{
+"name": "Head",
+"head": "Head",
+"tail": "HeadEnd",
+"parent": "Neck2"
+},
+{
+"name": "Tail1",
+"head": "Tail1",
+"tail": "Tail2",
+"parent": "Pelvis"
+},
+{
+"name": "Tail2",
+"head": "Tail2",
+"tail": "Tail3",
+"parent": "Tail1"
+},
+{
+"name": "Tail3",
+"head": "Tail3",
+"tail": "Tail4",
+"parent": "Tail2"
+},
+{
+"name": "Tail4",
+"head": "Tail4",
+"tail": "Tail5",
+"parent": "Tail3"
+},
+{
+"name": "Tail5",
+"head": "Tail5",
+"tail": "Tail6",
+"parent": "Tail4"
+},
+{
+"name": "Tail6",
+"head": "Tail6",
+"tail": "TailEnd",
+"parent": "Tail5"
+},
+{
+"name": "ScapL",
+"head": "ScapL",
+"tail": "ShoulderL",
+"parent": "Chest"
+},
+{
+"name": "HumerusL",
+"head": "ShoulderL",
+"tail": "ElbowL",
+"parent": "ScapL"
+},
+{
+"name": "RadiusL",
+"head": "ElbowL",
+"tail": "CarpusL",
+"parent": "HumerusL"
+},
+{
+"name": "FCannonL",
+"head": "CarpusL",
+"tail": "FFetlockL",
+"parent": "RadiusL"
+},
+{
+"name": "FPasternL",
+"head": "FFetlockL",
+"tail": "FCoffinL",
+"parent": "FCannonL"
+},
+{
+"name": "FHoofL",
+"head": "FCoffinL",
+"tail": "FToeL",
+"parent": "FPasternL"
+},
+{
+"name": "FemurL",
+"head": "HipL",
+"tail": "StifleL",
+"parent": "Pelvis"
+},
+{
+"name": "TibiaL",
+"head": "StifleL",
+"tail": "HockL",
+"parent": "FemurL"
+},
+{
+"name": "HCannonL",
+"head": "HockL",
+"tail": "HFetlockL",
+"parent": "TibiaL"
+},
+{
+"name": "HPasternL",
+"head": "HFetlockL",
+"tail": "HCoffinL",
+"parent": "HCannonL"
+},
+{
+"name": "HHoofL",
+"head": "HCoffinL",
+"tail": "HToeL",
+"parent": "HPasternL"
+},
+{
+"name": "ScapR",
+"head": "ScapR",
+"tail": "ShoulderR",
+"parent": "Chest"
+},
+{
+"name": "HumerusR",
+"head": "ShoulderR",
+"tail": "ElbowR",
+"parent": "ScapR"
+},
+{
+"name": "RadiusR",
+"head": "ElbowR",
+"tail": "CarpusR",
+"parent": "HumerusR"
+},
+{
+"name": "FCannonR",
+"head": "CarpusR",
+"tail": "FFetlockR",
+"parent": "RadiusR"
+},
+{
+"name": "FPasternR",
+"head": "FFetlockR",
+"tail": "FCoffinR",
+"parent": "FCannonR"
+},
+{
+"name": "FHoofR",
+"head": "FCoffinR",
+"tail": "FToeR",
+"parent": "FPasternR"
+},
+{
+"name": "FemurR",
+"head": "HipR",
+"tail": "StifleR",
+"parent": "Pelvis"
+},
+{
+"name": "TibiaR",
+"head": "StifleR",
+"tail": "HockR",
+"parent": "FemurR"
+},
+{
+"name": "HCannonR",
+"head": "HockR",
+"tail": "HFetlockR",
+"parent": "TibiaR"
+},
+{
+"name": "HPasternR",
+"head": "HFetlockR",
+"tail": "HCoffinR",
+"parent": "HCannonR"
+},
+{
+"name": "HHoofR",
+"head": "HCoffinR",
+"tail": "HToeR",
+"parent": "HPasternR"
+}
+],
+"prefix": "hz"
+}

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Car controller: listen to a tape</title>
+<style>
+  body { margin: 32px auto; max-width: 760px; padding: 0 20px; font: 14px/1.5 system-ui, sans-serif; color: #1c1d21; background: #f6f6f4; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 6px 0 14px; color: #55575e; }
+  button, label.pick { font: 600 13px system-ui, sans-serif; padding: 8px 14px; margin: 0 6px 6px 0; border: 0; border-radius: 999px; background: #1c1d21; color: #fff; cursor: pointer; display: inline-block; }
+  button.voice { background: #e3e3df; color: #1c1d21; }
+  button[disabled] { opacity: .35; cursor: default; }
+  table { border-collapse: collapse; margin-top: 14px; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid #deded9; }
+  th:first-child, td:first-child { text-align: left; }
+  canvas { width: 100%; height: 90px; margin-top: 14px; background: #fff; border-radius: 6px; }
+  #say { margin-top: 12px; min-height: 20px; }
+  .bad { color: #b3261e; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Listen to a tape</h1>
+<p>A tape is everything the car's document asked of the browser's audio during a scripted drive, written by
+<code>node check.mjs &lt;fixture.json&gt; --tape drive.json</code>. This page plays it back through the browser's own
+audio, off line: the whole mix, then each voice alone. Nothing here is recorded: every sound is synthesised.</p>
+<label class="pick">Open a tape<input id="file" type="file" accept=".json" hidden></label>
+<button id="play" disabled>Play the mix</button><button id="stop" disabled>Stop</button><button id="save" disabled>Save as WAV</button>
+<div id="voices"></div>
+<div id="say">No tape yet.</div>
+<canvas id="wave" width="1400" height="180"></canvas>
+<table id="levels"></table>
+<script>
+// Rebuilds the audio graph of a tape on an off-line context and replays every value at the time it was sent.
+// solo: the name of the one voice to keep (the others are not plugged into the mix), or null for all of them.
+async function render(tape, solo) {
+  const rate = tape.sampleRate, ctx = new OfflineAudioContext(2, Math.ceil(tape.seconds * rate), rate);
+  // the buffers the document filled (engine loops, noise, the room's echo), back from 16-bit samples
+  const buffers = (tape.buffers || []).map((b) => { const out = ctx.createBuffer(b.channels.length, atob(b.channels[0].pcm).length / 2, b.rate);
+    b.channels.forEach((c, i) => { const bytes = Uint8Array.from(atob(c.pcm), (ch) => ch.charCodeAt(0)), pcm = new Int16Array(bytes.buffer), d = out.getChannelData(i); for (let k = 0; k < d.length; k++) d[k] = pcm[k] / 32767 * c.scale; }); return out; });
+  let seed = 20240607; const dice = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const unplugged = new Set(); if (solo) for (const [name, ids] of Object.entries(tape.voices)) if (name !== solo) for (const id of ids) unplugged.add(id);
+  // a player is given its buffer before it starts, whenever the document handed it over: a start offset given to a
+  // player with no buffer yet would be lost (every noise would then start at the same place, and sound the same)
+  const given = {}; for (const op of tape.ops) if (op[0] === 'buffer' && !(op[1] in given)) given[op[1]] = buffers[op[2]];
+  const nodes = tape.nodes.map((n, id) => {
+    if (n.kind === 'destination') return ctx.destination;
+    if (n.kind === 'gain') return ctx.createGain();
+    if (n.kind === 'compressor') return ctx.createDynamicsCompressor();
+    if (n.kind === 'filter') { const f = ctx.createBiquadFilter(); f.type = n.type; return f; }
+    if (n.kind === 'shaper') { const s = ctx.createWaveShaper(); s.curve = Float32Array.from(n.curve); s.oversample = n.oversample; return s; }
+    if (n.kind === 'oscillator') { const o = ctx.createOscillator(); if (n.wave) o.setPeriodicWave(ctx.createPeriodicWave(Float32Array.from(n.wave.real), Float32Array.from(n.wave.imag))); else o.type = n.type; o.start(0); return o; }
+    if (n.kind === 'source') { const s = ctx.createBufferSource(); if (given[id]) s.buffer = given[id]; else if (n.noise) { const b = ctx.createBuffer(1, Math.round(n.noise * rate), rate), d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = dice() * 2 - 1; s.buffer = b; } s.loop = !!n.loop; s.start(0, n.started ? n.started[1] : 0); return s; }
+    if (n.kind === 'panner') return ctx.createStereoPanner();
+    if (n.kind === 'delay') return ctx.createDelay(n.most || 1);
+    if (n.kind === 'convolver') return ctx.createConvolver();
+    throw new Error('a tape node of an unknown kind: ' + n.kind);
+  });
+  for (const op of tape.ops) {
+    if (op[0] === 'buffer') { if (tape.nodes[op[1]].kind !== 'source') nodes[op[1]].buffer = buffers[op[2]]; continue; }
+    if (op[0] === 'connect') { if (!unplugged.has(op[1])) nodes[op[1]].connect(op.length > 3 ? nodes[op[2]][op[3]] : nodes[op[2]]); }
+    else if (op[3] === 'value') nodes[op[1]][op[2]].value = op[4];
+    else nodes[op[1]][op[2]][op[3]](...op.slice(4));
+  }
+  const done = await ctx.startRendering(); return [done.getChannelData(0), done.getChannelData(1)];
+}
+const dB = (v) => (v > 1e-7 ? 20 * Math.log10(v) : -140);
+// Peak, level, how much of the time it is heard, and how often it touches the ceiling.
+function measure(both, rate) {
+  const samples = both[0].map((v, i) => (v + both[1][i]) / 2);
+  let peak = 0, sum = 0, hot = 0; for (const side of both) for (const v of side) { if (Math.abs(v) > peak) peak = Math.abs(v); if (Math.abs(v) > 0.985) hot++; } const windows = [], step = Math.round(rate * 0.1);
+  for (let i = 0; i < samples.length; i += step) { let s = 0, n = 0; for (let j = i; j < Math.min(i + step, samples.length); j++) { const v = samples[j]; s += v * v; n++; } sum += s; windows.push(Math.sqrt(s / n)); }
+  const heard = windows.filter((w) => w > 0.001), loud = heard.length ? Math.sqrt(heard.reduce((a, w) => a + w * w, 0) / heard.length) : 0;
+  return { peakDb: +dB(peak).toFixed(1), rmsDb: +dB(Math.sqrt(sum / samples.length)).toFixed(1), whenHeardDb: +dB(loud).toFixed(1), heardShare: +(heard.length / windows.length).toFixed(2), loudestDb: +dB(Math.max(...windows)).toFixed(1), samplesAtCeiling: hot, notANumber: both.some((side) => side.some((v) => !Number.isFinite(v))) };
+}
+function wav(both, rate) { // stereo, 16 bits
+  const n = both[0].length, bytes = new DataView(new ArrayBuffer(44 + n * 4)), text = (at, s) => { for (let i = 0; i < s.length; i++) bytes.setUint8(at + i, s.charCodeAt(i)); };
+  text(0, 'RIFF'); bytes.setUint32(4, 36 + n * 4, true); text(8, 'WAVEfmt '); bytes.setUint32(16, 16, true); bytes.setUint16(20, 1, true); bytes.setUint16(22, 2, true);
+  bytes.setUint32(24, rate, true); bytes.setUint32(28, rate * 4, true); bytes.setUint16(32, 4, true); bytes.setUint16(34, 16, true); text(36, 'data'); bytes.setUint32(40, n * 4, true);
+  for (let i = 0; i < n; i++) for (let c = 0; c < 2; c++) bytes.setInt16(44 + i * 4 + c * 2, Math.round(Math.max(-1, Math.min(1, both[c][i])) * 32767), true);
+  return new Blob([bytes], { type: 'audio/wav' });
+}
+const el = (id) => document.getElementById(id), say = (text, bad) => { el('say').textContent = text; el('say').className = bad ? 'bad' : ''; };
+const takes = {}; let live = null, playing = null, rate = 48000;
+function draw(both) {
+  const samples = both[0].map((v, i) => (v + both[1][i]) / 2);
+  const c = el('wave'), g = c.getContext('2d'), per = samples.length / c.width; g.clearRect(0, 0, c.width, c.height); g.fillStyle = '#1c1d21';
+  for (let x = 0; x < c.width; x++) { let top = 0; for (let i = Math.floor(x * per); i < (x + 1) * per; i++) top = Math.max(top, Math.abs(samples[i] || 0)); g.fillRect(x, c.height / 2 - top * c.height / 2, 1, Math.max(1, top * c.height)); }
+}
+function play(name) {
+  stop(); live = live || new AudioContext({ sampleRate: rate }); live.resume();
+  const buffer = live.createBuffer(2, takes[name][0].length, rate); buffer.copyToChannel(takes[name][0], 0); buffer.copyToChannel(takes[name][1], 1);
+  playing = live.createBufferSource(); playing.buffer = buffer; playing.connect(live.destination); playing.start(); el('stop').disabled = false; draw(takes[name]);
+}
+function stop() { if (playing) { try { playing.stop(); } catch (e) { /* over already */ } playing = null; } el('stop').disabled = true; }
+async function open(tape, postTo) {
+  say('Rendering ' + tape.seconds.toFixed(1) + ' s, the mix then ' + Object.keys(tape.voices).length + ' voices...'); rate = tape.sampleRate;
+  const result = { seconds: tape.seconds, nodes: tape.nodes.length, mix: null, voices: {} };
+  takes.mix = await render(tape, null); result.mix = measure(takes.mix, rate);
+  for (const name of Object.keys(tape.voices)) { takes[name] = await render(tape, name); result.voices[name] = measure(takes[name], rate); }
+  const row = (name, m) => '<tr><td>' + name + '</td><td>' + m.peakDb + '</td><td>' + m.rmsDb + '</td><td>' + m.whenHeardDb + '</td><td>' + Math.round(m.heardShare * 100) + ' %</td><td>' + m.samplesAtCeiling + '</td></tr>';
+  el('levels').innerHTML = '<tr><th>voice</th><th>peak, dBFS</th><th>level, dBFS</th><th>level while heard</th><th>heard</th><th>samples at the ceiling</th></tr>' + row('the mix', result.mix) + Object.entries(result.voices).map(([n, m]) => row(n + ' alone', m)).join('');
+  el('voices').innerHTML = ''; for (const name of Object.keys(tape.voices)) { const b = document.createElement('button'); b.className = 'voice'; b.textContent = name; b.onclick = () => play(name); el('voices').appendChild(b); }
+  el('play').disabled = false; el('save').disabled = false; draw(takes.mix);
+  const wrong = result.mix.notANumber ? 'the render holds values that are not numbers' : result.mix.samplesAtCeiling > 50 ? 'the mix sits on the ceiling: lower sound.volume or a voice' : '';
+  say(wrong || 'Ready: ' + tape.seconds.toFixed(1) + ' s. Play the mix, or one voice alone.', !!wrong);
+  if (postTo) for (const name of Object.keys(takes)) await fetch(postTo + (postTo.includes('?') ? '&' : '?') + 'name=' + name + '.wav', { method: 'POST', body: wav(takes[name], rate) });
+  window.RESULT = result; // for a test that reads the numbers
+}
+el('play').onclick = () => play('mix'); el('stop').onclick = stop;
+el('save').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(wav(takes.mix, rate)); a.download = 'car-sound.wav'; a.click(); };
+el('file').onchange = async (e) => { try { await open(JSON.parse(await e.target.files[0].text())); } catch (err) { say('This tape could not be played: ' + err.message, true); window.RESULT = { error: String(err) }; } };
+// ?tape=<address of a tape> opens it at once; &post=<address> also sends each take there as a WAV (a local test).
+const asked = new URLSearchParams(location.search);
+if (asked.get('tape')) fetch(asked.get('tape')).then((r) => r.json()).then((tape) => open(tape, asked.get('post'))).catch((err) => { say('This tape could not be played: ' + err.message, true); window.RESULT = { error: String(err) }; });
+</script>
+</body>
+</html>

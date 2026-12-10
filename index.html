@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="pillowfort:mobile-ready">
+  <title>Rooftop Rush</title>
+  <script src="https://www.gstatic.com/pillowfort/storage/v1.js" crossorigin="anonymous"></script><script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/",
+      "@dimforge/rapier3d-compat": "https://cdn.jsdelivr.net/npm/@dimforge/rapier3d-compat@0.21.0/dist/rapier.mjs",
+      "howler": "https://cdn.jsdelivr.net/npm/howler@2.2.4/+esm"
+    }
+  }
+  </script>
+  <style>
+    @font-face {
+      font-family: 'Bangers';
+      src: url('assets/fonts/Bangers-Regular.ttf') format('truetype');
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'VarelaRound';
+      src: url('assets/fonts/VarelaRound-Regular.ttf') format('truetype');
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root {
+      --ink: #141418;
+      --paper: #fff8e7;
+      --yellow: #ffd93b;
+      --teal: #1ca89e;
+      --teal-dark: #127870;
+      --red: #e83f48;
+      --green: #2cc96b;
+      --blue: #2f89fc;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100dvh;
+      overflow: hidden;
+      background: #7ec8f2;
+      font-family: 'VarelaRound', sans-serif;
+      color: var(--ink);
+    }
+
+    #game-canvas {
+      display: block;
+      width: 100vw;
+      height: 100dvh;
+      touch-action: none;
+    }
+
+    #ui-root {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: clamp(10px, 2vw, 20px);
+    }
+
+    .comic-panel {
+      background: var(--paper);
+      border: 3.5px solid var(--ink);
+      border-radius: 14px;
+      box-shadow: 5px 5px 0 var(--ink);
+    }
+
+    .comic-btn {
+      pointer-events: auto;
+      font-family: 'Bangers', cursive;
+      letter-spacing: 1.5px;
+      font-size: clamp(18px, 2.4vw, 26px);
+      padding: 10px 22px;
+      background: var(--yellow);
+      color: var(--ink);
+      border: 3.5px solid var(--ink);
+      border-radius: 12px;
+      box-shadow: 4px 4px 0 var(--ink);
+      cursor: pointer;
+      transition: transform 0.08s ease, box-shadow 0.08s ease, background 0.1s ease;
+      line-height: 1.1;
+      text-transform: uppercase;
+    }
+
+    .comic-btn:hover {
+      transform: translate(-1px, -1px);
+      box-shadow: 5px 5px 0 var(--ink);
+    }
+
+    .comic-btn:active {
+      transform: translate(3px, 3px);
+      box-shadow: 1px 1px 0 var(--ink);
+    }
+
+    .comic-btn.primary {
+      background: var(--teal);
+      color: #fff;
+      text-shadow: 2px 2px 0 var(--ink);
+      font-size: clamp(24px, 3.2vw, 34px);
+      padding: 12px 34px;
+    }
+
+    .comic-btn.danger {
+      background: var(--red);
+      color: #fff;
+      text-shadow: 2px 2px 0 var(--ink);
+    }
+
+    .comic-btn.small {
+      font-size: clamp(15px, 1.8vw, 20px);
+      padding: 7px 14px;
+      border-width: 3px;
+      box-shadow: 3px 3px 0 var(--ink);
+    }
+
+    .comic-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    /* TOP HUD BAR */
+    #hud-top {
+      display: none;
+      width: 100%;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    #hud-top.visible {
+      display: flex;
+    }
+
+    .hud-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .hud-pill {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 13px;
+      background: var(--paper);
+      border: 3px solid var(--ink);
+      border-radius: 12px;
+      box-shadow: 3px 3px 0 var(--ink);
+      font-family: 'Bangers', cursive;
+      font-size: clamp(18px, 2.2vw, 24px);
+      letter-spacing: 1px;
+      line-height: 1;
+    }
+
+    .hud-pill.coin-pill {
+      background: var(--yellow);
+    }
+
+    .hud-pill.rain-pill {
+      background: #4ea5ff;
+      color: #fff;
+      text-shadow: 1.5px 1.5px 0 var(--ink);
+      display: none;
+      animation: pulseBadge 0.7s infinite alternate;
+    }
+
+    .hud-pill.rain-pill.active {
+      display: flex;
+    }
+
+    .hud-pill.slope-pill {
+      background: #ff9f43;
+      color: var(--ink);
+    }
+
+    .hud-pill.slope-pill.downhill {
+      background: #ff5e57;
+      color: #fff;
+      text-shadow: 1.5px 1.5px 0 var(--ink);
+    }
+
+    .hud-pill.slope-pill.uphill {
+      background: #ffd93b;
+      color: var(--ink);
+    }
+
+    @keyframes pulseBadge {
+      from { transform: scale(1) rotate(-1deg); }
+      to { transform: scale(1.06) rotate(1deg); }
+    }
+
+    .hearts-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .heart-icon {
+      font-size: clamp(18px, 2.2vw, 24px);
+      line-height: 1;
+      filter: drop-shadow(1.5px 1.5px 0 var(--ink));
+      transition: transform 0.15s ease, opacity 0.2s ease;
+    }
+
+    .heart-icon.lost {
+      opacity: 0.24;
+      filter: grayscale(1);
+    }
+
+    .shield-tag {
+      font-family: 'Bangers', cursive;
+      font-size: 15px;
+      background: var(--blue);
+      color: #fff;
+      padding: 2px 7px;
+      border-radius: 7px;
+      border: 2px solid var(--ink);
+      margin-left: 4px;
+      display: none;
+    }
+
+    .shield-tag.active {
+      display: inline-block;
+    }
+
+    /* COMIC POPUP BANNER */
+    #comic-popup {
+      position: fixed;
+      top: 78px;
+      left: 50%;
+      transform: translateX(-50%) scale(0.6) rotate(-4deg);
+      opacity: 0;
+      pointer-events: none;
+      font-family: 'Bangers', cursive;
+      font-size: clamp(26px, 3.8vw, 42px);
+      letter-spacing: 2px;
+      color: var(--yellow);
+      text-shadow: 3px 3px 0 var(--ink), -2px -2px 0 var(--ink), 2px -2px 0 var(--ink), -2px 2px 0 var(--ink);
+      transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.2, 1.5, 0.4, 1);
+      z-index: 14;
+      white-space: nowrap;
+    }
+
+    #comic-popup.show {
+      opacity: 1;
+      transform: translateX(-50%) scale(1) rotate(-3deg);
+    }
+
+    /* BOTTOM CONTROLS */
+    #hud-bottom {
+      display: none;
+      width: 100%;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    #hud-bottom.visible {
+      display: flex;
+    }
+
+    .steer-pad, .pedal-pad {
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+    }
+
+    .ctrl-btn {
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-family: 'Bangers', cursive;
+      letter-spacing: 1px;
+      border: 3.5px solid var(--ink);
+      border-radius: 14px;
+      box-shadow: 4px 4px 0 var(--ink);
+      cursor: pointer;
+      touch-action: none;
+      transition: transform 0.06s ease, box-shadow 0.06s ease;
+    }
+
+    .ctrl-btn:active, .ctrl-btn.pressed {
+      transform: translate(3px, 3px);
+      box-shadow: 1px 1px 0 var(--ink);
+    }
+
+    .ctrl-lane {
+      width: clamp(58px, 8.5vw, 76px);
+      height: clamp(54px, 7.8vw, 68px);
+      background: var(--yellow);
+      color: var(--ink);
+      font-size: clamp(24px, 3.4vw, 34px);
+    }
+
+    .ctrl-pedal {
+      width: clamp(66px, 9.5vw, 84px);
+      height: clamp(60px, 8.8vw, 78px);
+      font-size: clamp(16px, 2.1vw, 21px);
+      color: #fff;
+      text-shadow: 1.5px 1.5px 0 var(--ink);
+    }
+
+    .ctrl-pedal.brake {
+      background: var(--red);
+    }
+
+    .ctrl-pedal.gas {
+      background: var(--green);
+      height: clamp(70px, 10vw, 90px);
+    }
+
+    .speed-badge {
+      background: var(--paper);
+      border: 3px solid var(--ink);
+      border-radius: 12px;
+      box-shadow: 3px 3px 0 var(--ink);
+      padding: 6px 12px;
+      text-align: center;
+      font-family: 'Bangers', cursive;
+      line-height: 1.05;
+    }
+
+    .speed-val {
+      font-size: clamp(22px, 3vw, 30px);
+      color: var(--teal-dark);
+    }
+
+    .speed-unit {
+      font-family: 'VarelaRound', sans-serif;
+      font-size: 11px;
+      font-weight: bold;
+      letter-spacing: 0.5px;
+    }
+
+    /* OVERLAY SCREENS (Title / Garage / Pause / Game Over) */
+    .overlay-screen {
+      position: fixed;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 20;
+      pointer-events: none;
+    }
+
+    .overlay-screen.visible {
+      display: flex;
+    }
+
+    /* Title screen keeps live 3D car visible in center-bottom! */
+    #screen-title {
+      justify-content: space-between;
+      padding: clamp(18px, 3.5vh, 34px) 18px clamp(16px, 3vh, 28px);
+      background: radial-gradient(circle at 50% 45%, rgba(255,255,255,0) 35%, rgba(20,20,24,0.22) 100%);
+    }
+
+    .title-banner {
+      text-align: center;
+      transform: rotate(-2deg);
+      pointer-events: none;
+    }
+
+    .title-kicker {
+      display: inline-block;
+      background: var(--red);
+      color: #fff;
+      font-family: 'Bangers', cursive;
+      font-size: clamp(14px, 1.9vw, 19px);
+      letter-spacing: 2px;
+      padding: 4px 14px;
+      border: 3px solid var(--ink);
+      border-radius: 8px;
+      box-shadow: 3px 3px 0 var(--ink);
+      margin-bottom: 6px;
+    }
+
+    .title-main {
+      margin: 0;
+      font-family: 'Bangers', cursive;
+      font-size: clamp(48px, 8.5vw, 86px);
+      line-height: 0.94;
+      letter-spacing: 3px;
+      color: var(--yellow);
+      text-shadow:
+        4px 4px 0 var(--ink),
+        -3px -3px 0 var(--ink),
+        3px -3px 0 var(--ink),
+        -3px 3px 0 var(--ink),
+        7px 7px 0 rgba(20, 20, 24, 0.35);
+    }
+
+    .title-actions {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      pointer-events: auto;
+    }
+
+    .btn-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .controls-strip {
+      background: rgba(255, 248, 231, 0.94);
+      border: 3px solid var(--ink);
+      border-radius: 10px;
+      box-shadow: 3px 3px 0 var(--ink);
+      padding: 6px 14px;
+      font-size: clamp(12px, 1.5vw, 14px);
+      font-weight: bold;
+      text-align: center;
+      max-width: 92vw;
+    }
+
+    /* MODAL CARDS (Garage, Pause, Game Over) */
+    .modal-backdrop {
+      background: rgba(20, 20, 28, 0.45);
+      pointer-events: auto;
+    }
+
+    .modal-card {
+      width: min(720px, 94vw);
+      max-height: 88dvh;
+      overflow-y: auto;
+      padding: clamp(16px, 2.5vw, 24px);
+      pointer-events: auto;
+      text-align: center;
+    }
+
+    .modal-card.compact {
+      width: min(440px, 92vw);
+    }
+
+    .modal-title {
+      margin: 0 0 8px;
+      font-family: 'Bangers', cursive;
+      font-size: clamp(32px, 4.5vw, 46px);
+      letter-spacing: 2px;
+      color: var(--teal-dark);
+      text-shadow: 2px 2px 0 var(--yellow);
+    }
+
+    .modal-sub {
+      margin: 0 0 14px;
+      font-size: 14px;
+      font-weight: bold;
+      color: #3a3a44;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin: 14px 0 18px;
+    }
+
+    .stat-box {
+      background: #fff;
+      border: 3px solid var(--ink);
+      border-radius: 10px;
+      padding: 8px 6px;
+      box-shadow: 3px 3px 0 var(--ink);
+    }
+
+    .stat-label {
+      font-size: 12px;
+      font-weight: bold;
+      color: #555;
+      text-transform: uppercase;
+    }
+
+    .stat-value {
+      font-family: 'Bangers', cursive;
+      font-size: clamp(22px, 3vw, 30px);
+      color: var(--ink);
+      letter-spacing: 1px;
+    }
+
+    .garage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 12px;
+      margin: 12px 0 18px;
+      text-align: left;
+    }
+
+    .upgrade-card {
+      background: #fff;
+      border: 3px solid var(--ink);
+      border-radius: 12px;
+      box-shadow: 4px 4px 0 var(--ink);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .upgrade-card.owned {
+      background: #e7fbf7;
+      border-color: var(--teal-dark);
+    }
+
+    .upgrade-name {
+      font-family: 'Bangers', cursive;
+      font-size: 22px;
+      letter-spacing: 1px;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    .upgrade-desc {
+      font-size: 13px;
+      line-height: 1.35;
+      color: #333;
+      margin: 0;
+    }
+
+    .upgrade-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .price-tag {
+      font-family: 'Bangers', cursive;
+      font-size: 19px;
+      color: #a66a00;
+    }
+
+    @media (max-width: 600px) {
+      .hud-pill {
+        padding: 5px 9px;
+        font-size: 16px;
+      }
+      .stats-grid {
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .garage-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="loading-screen" style="position:fixed;inset:0;z-index:9999;background:linear-gradient(180deg,#7ec8f2 0%,#bfe6ff 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;font-family:'Bangers',sans-serif;transition:opacity 0.35s ease;">
+    <div style="font-size:44px;letter-spacing:2px;color:#ffd93b;-webkit-text-stroke:2px #141418;text-shadow:4px 4px 0 #141418;">ROOFTOP RUSH</div>
+    <div style="width:min(320px,80vw);height:24px;background:#fff8e7;border:3px solid #141418;border-radius:999px;overflow:hidden;box-shadow:3px 3px 0 #141418;">
+      <div id="loading-bar" style="width:0%;height:100%;background:#2cc96b;transition:width 0.15s ease;"></div>
+    </div>
+    <div id="loading-pct" style="font-family:'VarelaRound',sans-serif;font-weight:700;font-size:15px;color:#141418;">LOADING MODELS... 0%</div>
+  </div>
+  <canvas id="game-canvas"></canvas>
+
+  <div id="ui-root">
+    <!-- TOP HUD -->
+    <div id="hud-top">
+      <div class="hud-group">
+        <div class="hud-pill" id="hud-hearts-pill" aria-label="Hearts">
+          <div class="hearts-row" id="hud-hearts"></div>
+          <span class="shield-tag" id="hud-shield">SHIELD</span>
+        </div>
+        <div class="hud-pill coin-pill" id="hud-coins-pill">
+          <span>★</span>
+          <span id="hud-coins">0</span>
+        </div>
+      </div>
+
+      <div class="hud-group">
+        <div class="hud-pill" id="hud-dist-pill">
+          <span id="hud-dist">0m</span>
+        </div>
+        <div class="hud-pill slope-pill" id="hud-slope">FLAT</div>
+        <div class="hud-pill rain-pill" id="hud-rain">RAIN! SLIPPERY</div>
+      </div>
+
+      <div class="hud-group">
+        <button class="comic-btn small" id="btn-mute" type="button" title="Toggle Sound">SFX ON</button>
+        <button class="comic-btn small" id="btn-pause" type="button" title="Pause Game">PAUSE</button>
+      </div>
+    </div>
+
+    <!-- CENTER COMIC POPUP -->
+    <div id="comic-popup">AIRTIME!</div>
+
+    <!-- BOTTOM CONTROLS -->
+    <div id="hud-bottom">
+      <div class="steer-pad">
+        <button class="ctrl-btn ctrl-lane" id="btn-left" type="button" aria-label="Steer Left">◀</button>
+        <button class="ctrl-btn ctrl-lane" id="btn-right" type="button" aria-label="Steer Right">▶</button>
+      </div>
+
+      <div class="speed-badge">
+        <div class="speed-val" id="hud-speed">0</div>
+        <div class="speed-unit">MPH</div>
+      </div>
+
+      <div class="pedal-pad">
+        <button class="ctrl-btn ctrl-pedal brake" id="btn-brake" type="button" aria-label="Brake">BRAKE</button>
+        <button class="ctrl-btn ctrl-pedal gas" id="btn-gas" type="button" aria-label="Gas">GAS</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TITLE OVERLAY -->
+  <div id="screen-title" class="overlay-screen visible">
+    <div class="title-banner">
+      <div class="title-kicker">LONDON COMIC COMMUTE</div>
+      <h1 class="title-main">ROOFTOP RUSH</h1>
+    </div>
+
+    <div class="title-actions">
+      <div class="btn-row">
+        <button class="comic-btn primary" id="btn-start" type="button">DRIVE!</button>
+        <button class="comic-btn" id="btn-title-garage" type="button">GARAGE (<span id="title-bank">0</span> ★)</button>
+      </div>
+      <div class="controls-strip">
+        Hold A / D or ◀ / ▶ to Steer • W / S Gas &amp; Brake • Dodge Traffic &amp; Watch Slippery Hills!
+      </div>
+    </div>
+  </div>
+
+  <!-- GARAGE OVERLAY -->
+  <div id="screen-garage" class="overlay-screen modal-backdrop">
+    <div class="comic-panel modal-card">
+      <h2 class="modal-title">ROOFTOP GARAGE</h2>
+      <p class="modal-sub">Strap quirky vintage furniture onto your teal hatchback! Bank: <strong id="garage-bank">0</strong> ★</p>
+      <div class="garage-grid" id="garage-grid"></div>
+      <div class="btn-row">
+        <button class="comic-btn primary" id="btn-garage-drive" type="button">DRIVE!</button>
+        <button class="comic-btn" id="btn-garage-back" type="button">BACK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PAUSE OVERLAY -->
+  <div id="screen-pause" class="overlay-screen modal-backdrop">
+    <div class="comic-panel modal-card compact">
+      <h2 class="modal-title">PAUSED</h2>
+      <p class="modal-sub">Catch your breath before the next steep hill!</p>
+      <div class="btn-row">
+        <button class="comic-btn primary" id="btn-resume" type="button">RESUME</button>
+        <button class="comic-btn" id="btn-pause-restart" type="button">RESTART</button>
+        <button class="comic-btn danger" id="btn-pause-title" type="button">TITLE</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GAME OVER OVERLAY -->
+  <div id="screen-gameover" class="overlay-screen modal-backdrop">
+    <div class="comic-panel modal-card compact">
+      <h2 class="modal-title">FENDER BENDER!</h2>
+      <p class="modal-sub">The armchair held on, barely!</p>
+      <div class="stats-grid">
+        <div class="stat-box">
+          <div class="stat-label">Distance</div>
+          <div class="stat-value" id="go-dist">0m</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Coins</div>
+          <div class="stat-value" id="go-coins">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Best</div>
+          <div class="stat-value" id="go-best">0m</div>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="comic-btn primary" id="btn-retry" type="button">DRIVE AGAIN</button>
+        <button class="comic-btn" id="btn-go-garage" type="button">GARAGE</button>
+        <button class="comic-btn small" id="btn-go-title" type="button">TITLE</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="dist/bundle.js?v=13"></script>
+</body>
+</html>

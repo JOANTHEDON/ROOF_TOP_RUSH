@@ -1,0 +1,1100 @@
+<!doctype html>
+<html>
+<head>
+<style>
+  /* the page stays transparent: the 3D scene shows through */
+  #meadow-alert { position: fixed; left: 12px; top: 12px; max-width: 60vw; padding: 10px 14px; background: rgba(140, 20, 20, 0.92); color: #fff; font: 12px/1.45 system-ui, sans-serif; border-radius: 8px; display: none; white-space: pre-wrap; z-index: 2; }
+  #meadow-input { position: fixed; inset: 0; pointer-events: none; touch-action: none; cursor: grab; z-index: 1; }
+  #meadow-input:active { cursor: grabbing; }
+  #meadow-sun { position: fixed; right: 12px; bottom: 12px; padding: 8px 12px; background: rgba(20, 24, 20, 0.55); color: #f2f2ea; font: 11px/1.4 system-ui, sans-serif; border-radius: 6px; display: none; z-index: 3; }
+  #meadow-sun label { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+  #meadow-sun input { width: 150px; accent-color: #f0c46a; }
+  #meadow-help { position: fixed; left: 12px; bottom: 12px; padding: 6px 10px; background: rgba(20, 24, 20, 0.55); color: #f2f2ea; font: 11px/1.4 system-ui, sans-serif; border-radius: 6px; display: none; pointer-events: none; z-index: 2; }
+</style>
+</head>
+<body>
+<div id="meadow-input"></div>
+<div id="meadow-help">drag: orbit &middot; right-drag or shift-drag: pan &middot; ZQSD / WASD / arrows: move &middot; wheel: zoom &middot; T: walk the path</div>
+<div id="meadow-alert"></div>
+<div id="meadow-sun"><label>sun direction <input id="meadow-sun-az" type="range" min="-180" max="180" step="1"></label><label>sun height <input id="meadow-sun-el" type="range" min="3" max="75" step="0.5"></label><label>season <input id="meadow-season" type="range" min="0" max="1" step="0.01"></label></div>
+<script>
+// =====================================================================================================================
+// A procedural meadow on rolling hills (meadow skill, references/meadow-document.html).
+//
+// Scene objects this document expects (built with scripts/build_scene.js in run_code):
+//   'Meadow Ground'      a heightfield mesh of meadowHill (checked at load)
+//   'Flora Grass N', 'Flora Far Grass N', 'Flora Horizon Grass N', 'Flora Flower Heads N', 'Flora Flower Stems N'
+//                        fixed meshes whose vertices carry only an id in uv (hidden in the file; shown once their
+//                        material is on). The vertex stage places every plant: the bridge has no instancing.
+//   'Meadow Motes'       optional: n quads (uv.x = corner + 2 x mote), drifting specks of light (MEADOW_MOTES)
+//   'Meadow Camera'      the Play camera (playControls('none')): this document drives it (orbit, or a walk along the path)
+//   'Directional Light'  the sun (it aims at the scene origin; its `size` bounds where shadows exist)
+// Adapt the SETTINGS block to a scene; everything below it derives from it.
+//
+// Two worlds (MEADOW_WORLD.infinite):
+//   infinite (a new, empty scene): the ground and the meadow go on forever. The ground mesh follows the camera, and a
+//     floating origin moves the meadow's world under a camera that stays near the scene origin, so the sun's shadows
+//     always cover the view. Only the meadow's own objects move with it: never use it in a scene with other content.
+//   bounded (an existing scene): the origin stays put, the meadow fades at MEADOW_GROUND.edge and the orbit target
+//     stays within MEADOW_VIEW.roam of the centre.
+// =====================================================================================================================
+
+// =============================== SETTINGS (read-only) ===============================
+// infinite: see above. recenter: how far the orbit target (or the walker) may get from the floating origin before the
+// origin moves (see meadowOrigin). The origin stands still in between: a world sliding under a fixed shadow map, even
+// by a fraction of a texel, makes every shadow thinner than a texel (the grass's) flicker from frame to frame
+const MEADOW_WORLD = Object.freeze({ infinite: true, recenter: 1500 });
+// The sun's shadow map, as set on the 'Directional Light' (its `size` and `shadowResolution`): the floating origin
+// jumps by whole texels of it (meadowShadowSnap), so a jump does not move the shadows either. Keep in step with the light
+const MEADOW_SHADOW = Object.freeze({ size: 9000, res: 2048 });
+// One source for JS numbers and TSL nodes: meadowHill and meadowLaneDist below are written with node-style methods
+// (x.mul(2).sin()), so the same code builds the mesh in run_code, runs the checks, and becomes the shaders. They
+// cannot drift apart.
+function meadowNum(v) {
+  const n = (a) => (typeof a === 'number' ? a : a.v), W = meadowNum;
+  return { v, add: (a) => W(v + n(a)), sub: (a) => W(v - n(a)), mul: (a) => W(v * n(a)), div: (a) => W(v / n(a)),
+    sin: () => W(Math.sin(v)), cos: () => W(Math.cos(v)), exp: () => W(Math.exp(v)), sqrt: () => W(Math.sqrt(v)), abs: () => W(Math.abs(v)),
+    floor: () => W(Math.floor(v)), fract: () => W(v - Math.floor(v)), step: (e) => W(v >= n(e) ? 1 : 0),
+    clamp: (a, b) => W(Math.min(n(b), Math.max(n(a), v))) };
+}
+// The ground's height at (x, z). Keep it identical to scripts/build_scene.js (the offline check compares them).
+function meadowHill(x, z) {
+  const bump = (cx, cz, s, a) => { const dx = x.sub(cx), dz = z.sub(cz); return dx.mul(dx).add(dz.mul(dz)).div(-s * s).exp().mul(a); };
+  return x.mul(0.00042).add(0.7).sin().mul(z.mul(0.00037).sub(0.4).cos()).mul(200)
+    .add(x.mul(0.6).add(z.mul(0.8)).mul(0.00071).add(1.9).sin().mul(120))
+    .add(x.mul(-0.7).add(z.mul(0.5)).mul(0.0013).add(0.3).sin().mul(60))
+    .add(bump(2600, -1400, 1400, 180)).add(bump(-2300, 2600, 1200, -140)).add(440);
+}
+const meadowHillY = (x, z) => meadowHill(meadowNum(x), meadowNum(z)).v;
+// The ground mesh: half width and quads per side (its grid step is what the infinite ground snaps to); in a bounded
+// world, where the meadow starts / is whole (square distance from the centre)
+const MEADOW_GROUND = Object.freeze({ half: 11000, nseg: 240, edge: Object.freeze([10800, 9800]), skirt: 20 }); // skirt: see groundMat
+// A mown path: a closed loop round the origin, radius r + a2 sin(2 th + p2) + a3 sin(3 th + p3). The walk tour follows it.
+const MEADOW_PATH = Object.freeze({ r: 1800, a2: 280, p2: 0.4, a3: 160, p3: 1.3 });
+// The distance from (x, z) to the path, without atan (the angle's sines and cosines come from x / r and z / r):
+// |r - R(th)| / sqrt(1 + (R'(th) / r)^2), close to the true distance near the path (checked offline); and the way
+// out of the path (ox, oz): the gradient of r - R(th), (c + q s, s - q c) / sqrt(1 + q^2), signed by the side
+function meadowLaneGeom(x, z) {
+  const P = MEADOW_PATH, r = x.mul(x).add(z.mul(z)).add(1).sqrt(), c = x.div(r), s = z.div(r);
+  const s2 = s.mul(c).mul(2), c2 = c.mul(c).sub(s.mul(s)), s3 = s.mul(3).sub(s.mul(s).mul(s).mul(4)), c3 = c.mul(c).mul(c).mul(4).sub(c.mul(3));
+  const sp2 = Math.sin(P.p2), cp2 = Math.cos(P.p2), sp3 = Math.sin(P.p3), cp3 = Math.cos(P.p3);
+  const R = s2.mul(cp2).add(c2.mul(sp2)).mul(P.a2).add(s3.mul(cp3).add(c3.mul(sp3)).mul(P.a3)).add(P.r);
+  const dR = c2.mul(cp2).sub(s2.mul(sp2)).mul(2 * P.a2).add(c3.mul(cp3).sub(s3.mul(sp3)).mul(3 * P.a3)), q = dR.div(r);
+  const f = r.sub(R), k = q.mul(q).add(1).sqrt(), side = f.div(f.abs().add(1e-3));
+  return { d: f.abs().div(k), ox: c.add(q.mul(s)).div(k).mul(side), oz: s.sub(q.mul(c)).div(k).mul(side) };
+}
+function meadowLaneDist(x, z) { return meadowLaneGeom(x, z).d; }
+// The path's bands at (x, z), node-style: d, the distance to the centreline; edge, where the packed core ends;
+// grows, where the meadow starts; dens, 0 on the path to 1 in the meadow; trample, 0 where the meadow starts to 1
+// where it stands whole; ox, oz: the way out of the path. Plain sines (no noise texture), so JS and the GPU compute
+// the same edge. full = false gives the mean edges (cheaper: for what stands too far away to show the wobble)
+function meadowLaneBands(x, z, full = true) {
+  const K = MEADOW_LANE, g = meadowLaneGeom(x, z), d = g.d;
+  const ss = (a, b, v) => { const k = v.sub(a).div(b.sub(a)).clamp(0, 1); return k.mul(k).mul(k.mul(-2).add(3)); };
+  if (!full) { const edge = d.mul(0).add((K.core[0] + K.core[1]) / 2), grows = edge.add((K.margin[0] + K.margin[1]) / 2);
+    return { d, ox: g.ox, oz: g.oz, edge, grows, dens: ss(grows, grows.add(K.grow), d), trample: ss(grows, grows.add(K.trample), d) }; }
+  const slow = x.mul(1 / K.coreAt).add(z.mul(0.63 / K.coreAt)).add(0.4).sin().mul(z.mul(0.77 / K.coreAt).sub(x.mul(0.31 / K.coreAt)).add(1.7).cos()).mul(0.5).add(0.5);
+  const wob = x.mul(0.21).add(z.mul(0.13)).add(1.1).sin().mul(0.55).add(x.mul(-0.09).add(z.mul(0.27)).add(2.3).sin().mul(0.45)).mul(K.wobble);
+  const edge = slow.mul(K.core[1] - K.core[0]).add(K.core[0]).add(wob);
+  const grows = edge.add(x.mul(0.05).add(z.mul(0.031)).sin().mul(0.5).add(0.5).mul(K.margin[1] - K.margin[0]).add(K.margin[0]));
+  return { d, ox: g.ox, oz: g.oz, edge, grows, dens: ss(grows, grows.add(K.grow), d), trample: ss(grows, grows.add(K.trample), d) };
+}
+// How much (x, z) lies in a sown field (MEADOW_FIELDS), node-style: rectangles on a grid turned `angle`, a random
+// `share` of them sown, each inset by `margin`, with a soft edge (no step: the same in JS and on the GPU)
+function meadowField(x, z) {
+  const F = MEADOW_FIELDS, a = (F.angle * Math.PI) / 180, ca = Math.cos(a), sa = Math.sin(a);
+  const u = x.mul(ca).add(z.mul(sa)).div(F.cell[0]), w = z.mul(ca).sub(x.mul(sa)).div(F.cell[1]), iu = u.floor(), iw = w.floor();
+  const sown = meadowHash(iu.mul(7.31).add(iw.mul(1.97)).add(0.53)).mul(-1).add(F.share).mul(1000).clamp(0, 1);
+  const inU = u.sub(iu).sub(0.5).abs().mul(-1).add(0.5 - F.margin).mul(F.cell[0] / F.edge).clamp(0, 1);
+  const inW = w.sub(iw).sub(0.5).abs().mul(-1).add(0.5 - F.margin).mul(F.cell[1] / F.edge).clamp(0, 1);
+  return sown.mul(inU).mul(inW);
+}
+// The Laplacian of meadowHill at (x, z), exact (> 0 in a hollow, < 0 on a crest), node-style. It costs about one
+// meadowHill where finite differences would cost four or five per vertex. Keep it in step with meadowHill: the
+// offline check compares it with finite differences of meadowHill (for another ground, rewrite it, or use
+// (h(x+e, z) + h(x-e, z) + h(x, z+e) + h(x, z-e) - 4 h) / e^2)
+function meadowHillLap(x, z) {
+  const bump = (cx, cz, s, a) => { const dx = x.sub(cx), dz = z.sub(cz), r2 = dx.mul(dx).add(dz.mul(dz)); return r2.div(-s * s).exp().mul(a).mul(r2.mul(4 / s ** 4).sub(4 / (s * s))); };
+  return x.mul(0.00042).add(0.7).sin().mul(z.mul(0.00037).sub(0.4).cos()).mul(-200 * (0.00042 ** 2 + 0.00037 ** 2))
+    .add(x.mul(0.6).add(z.mul(0.8)).mul(0.00071).add(1.9).sin().mul(-120 * 0.00071 ** 2))
+    .add(x.mul(-0.7).add(z.mul(0.5)).mul(0.0013).add(0.3).sin().mul(-60 * 0.74 * 0.0013 ** 2))
+    .add(bump(2600, -1400, 1400, 180)).add(bump(-2300, 2600, 1200, -140));
+}
+// The ground's shape at (x, z): how far it sits below (hollow) or above (ridge) its surroundings FLORA_RULES.reach
+// away (reach^2 / 4 x the Laplacian: the same as the mean of four points that far, to second order), 0 to 1 over
+// FLORA_RULES.depth. Node-style (the offline check runs it in float32 against JS)
+function meadowTerrain(x, z) {
+  const d = meadowHillLap(x, z).mul((FLORA_RULES.reach ** 2) / 4 / FLORA_RULES.depth);
+  return { hollow: d.clamp(0, 1), ridge: d.mul(-1).clamp(0, 1) };
+}
+// The clump cells: Voronoi cells of `cell` units over world (x, z), jittered centres. Node-style like meadowHill, so
+// it runs as JS (meadowNum) and as TSL; the offline check runs it in float32, as the GPU does, and against a wider
+// search. Returns the nearest centre (world x, z), the cell's random id in [0, 1), and the distance to the centre
+// in cells (0 at the centre, about 0.5 to 0.7 at the rim)
+// (a hash without sin: three multiplies and fracts, cheap per vertex; Dave Hoskins' hash11)
+const meadowHash = (k) => { const p = k.mul(0.1031).fract(), q = p.mul(p.add(33.33)); return q.mul(q.add(q)).fract(); };
+function meadowCell(x, z, cell) {
+  const gx = x.div(cell), gz = z.div(cell), ix = gx.floor(), iz = gz.floor();
+  let best = null, cx = null, cz = null, kx = null, kz = null;
+  for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+    const ax = ix.add(i), az = iz.add(j), k = ax.mul(7.31).add(az.mul(1.97));
+    const px = ax.add(meadowHash(k).mul(0.8).add(0.1)), pz = az.add(meadowHash(k.add(0.613)).mul(0.8).add(0.1));
+    const dx = px.sub(gx), dz = pz.sub(gz), d2 = dx.mul(dx).add(dz.mul(dz));
+    if (best === null) { best = d2; cx = px; cz = pz; kx = ax; kz = az; continue; }
+    const w = best.step(d2); // 1 where this centre is nearer
+    best = best.add(d2.sub(best).mul(w)); cx = cx.add(px.sub(cx).mul(w)); cz = cz.add(pz.sub(cz).mul(w));
+    kx = kx.add(ax.sub(kx).mul(w)); kz = kz.add(az.sub(kz).mul(w));
+  }
+  return { x: cx.mul(cell), z: cz.mul(cell), id: meadowHash(kx.mul(7.31).add(kz.mul(1.97)).add(0.271)), d: best.sqrt() };
+}
+// The walk tour (T): speed (units/s), eye height over the ground, how far ahead it looks and how low, look-round (deg, period s)
+const MEADOW_WALK = Object.freeze({ speed: 110, eye: 165, lookAt: 700, lookY: 0.35, sway: 16, swayT: 23 });
+// The orbit camera: distance range and start, pitch range and start (deg), target height over the ground, how far the
+// target may roam from the centre in a bounded world, move speed (units/s at distance 1000), drag sensitivity
+// (deg / pixel), easing (1/s), lowest eye height over the ground
+const MEADOW_VIEW = Object.freeze({ dist: Object.freeze([150, 5000]), dist0: 850, pitch: Object.freeze([2, 80]), pitch0: 12, targetY: 60, roam: 4000,
+  move: 900, drag: 0.3, ease: 8, floor: 35, sunTurn: 70 }); // sunTurn: Play starts looking this many degrees right of the sun (0: into it)
+// The panel in Play (bottom right): two sliders that move the 'Directional Light' round the scene origin (where it
+// aims): direction (degrees from +z toward +x) and height over the horizon, within `height`; one for the season
+// (FLORA_SEASON). panel: false hides it
+const MEADOW_SUN = Object.freeze({ panel: true, height: Object.freeze([3, 75]) });
+// The wind: one field for every plant and the motes (meadowWind). dir: where it blows; lean: the steady lean; waves:
+// gusts travelling downwind [wavelength, speed (units/s), strength, angle off the wind (deg)], their strength varying
+// over the field (patch: the size of those patches); groups: gusts come and go in groups [length, speed] (a slow
+// envelope); curve: how the bands bend [noise size, radians]; flutter: [rate (rad/s), strength]; lift: how far a
+// gust-bent blade turns to its lighter, yellower side; glint: the faint sky it shines. The clock wraps every
+// `period` s and every rate of time is a whole number of cycles per period (meadowRate), so nothing jumps when it
+// wraps (the offline check looks for raw rates)
+const MEADOW_WIND = Object.freeze({ dir: Object.freeze([0.8, 0.6]), lean: 0.3, period: 1200,
+  waves: Object.freeze([Object.freeze([2600, 260, 0.55, 0]), Object.freeze([1100, 210, 0.14, 24])]), patch: 1400,
+  groups: Object.freeze([9000, 320]), curve: Object.freeze([900, 4]), flutter: Object.freeze([4.3, 0.12]),
+  lift: 0.5, glint: 0.18 });
+const MEADOW_TURF = '#5d7a3e'; // the ground's colour: every plant colour derives from it
+
+// The meadow. Lengths in world units, tuned at ~100 units per metre (grass 30-80, tall grass in ear up to ~130).
+const FLORA_TILE = 2400, FLORA_AHEAD = 600, FLORA_BLADES = 10, FLORA_GROUP = 6, FLORA_SINK = 2.5;
+const FLORA_EDGE = Object.freeze([0.72, 0.99]); // where a ring's plants start to shrink, and are gone (0: window centre, 1: its edge)
+const FLORA_SHADE = Object.freeze([0.15, 0.98]); // where the near ring's shadows start to fade, and are gone (as FLORA_EDGE)
+const FLORA_FAR = Object.freeze({ tile: 3200, ahead: 1500, edge: Object.freeze([0.6, 0.98]), blades: 4, tall: 1.15, wide: Object.freeze([1.75, 2.3]), keep: Object.freeze([1, 0.5]), wideAt: Object.freeze([1600, 3000]), spread: 1.7 });
+const FLORA_HORIZON = Object.freeze({ tile: 7400, ahead: 3800, edge: Object.freeze([0.75, 0.97]), blades: 2, tall: 1.4, wide: Object.freeze([5.5, 8]), keep: Object.freeze([1, 1]), wideAt: Object.freeze([2800, 7000]), spread: 2.6 });
+const FLORA_RINGS = Object.freeze({ far: FLORA_FAR, horizon: FLORA_HORIZON });
+const FLORA_MELT = Object.freeze([2000, 7000, 0.85]); // from the viewer: where an outer-ring tuft starts to take the turf's colour, where it is done, how much
+const FLORA_FLOWERS = Object.freeze({ tile: 6400, ahead: 2900, edge: Object.freeze([0.8, 0.98]), heads: 2.6, headsAt: Object.freeze([1300, 5000]), melt: Object.freeze([3000, 6500, 0.7]) });
+const FLORA_BLOOM = 0.8; // how many of the flowers' groups flower in a full patch
+// Flower patches: the patch noise's period (units), where a patch starts / is full (higher: fewer, smaller patches,
+// further apart), and the share of groups flowering outside patches
+const FLORA_PATCH = Object.freeze({ scale: 420, at: Object.freeze([0.6, 0.86]), scatter: 0.025 });
+// Grass ears (the profile's `ears` species): where the grass grows tall (zone: the tall-grass noise where they start /
+// are full), `share` of the flower slots no flower uses carry one. They live in the flower meshes (the near grass has
+// only 3 rows per blade: a blade cannot take the shape of an ear)
+const FLORA_EARS = Object.freeze({ share: 0.45, zone: Object.freeze([0.42, 0.68]) });
+// The tall sparse silhouettes (the profile's `tall` species): `share` of the free slots (no flower, no ear) where a
+// broad noise (`patch` wide) passes `at`; the second species where a second noise plus `crest` x the crests passes
+// 0.5; `stem`: where their stems fade (they are silhouettes)
+const FLORA_TALL = Object.freeze({ share: 0.06, patch: 900, at: Object.freeze([0.62, 0.85]), crest: 0.5, stem: Object.freeze([2500, 4000]) });
+const FLORA_STEM = Object.freeze([700, 1100]); // from the viewer: where a stem starts to thin, and is gone
+// The grass: blade length [fine, tall], how much of the meadow grows tall (a threshold added to the tall-grass
+// zone: higher, more tall tufts) and the colour of a tall tuft's ear
+const FLORA_GRASS = Object.freeze({ len: Object.freeze([31, 82]), tall: 0.07, ear: '#d6c483' });
+// Fields (wheat, rye): rectangles `cell` [along, across] on a grid turned `angle` degrees, `share` of them sown, a
+// `margin` (of the cell) left as meadow round each, a soft edge `edge` units wide. In a field the grass stands tall,
+// straight and `len` x longer in `col`, the ground is stubble, and the profile's `field` species (an ear) fills
+// `ears` of the flower slots. share 0: no fields (nothing of it is built)
+const MEADOW_FIELDS = Object.freeze({ share: 0, cell: Object.freeze([1900, 1200]), angle: 18, margin: 0.14, edge: 30, len: 1.3, col: '#d9a54f', ears: 0.7 });
+
+// ---------------- Species and the meadow's profile ----------------
+// Every plant of the flower meshes is a species: an archetype (how it is drawn: MEADOW_DRAW) and its numbers. A new
+// flower is a new entry here, not new shader code. Shared: `len` the stem, `w` the head's width, `h` its height
+// (default w), `stem` the stem strip's width (a tall plant's leaves are drawn on it). Colours are hex.
+//   petals: `petals` [count, inner radius, outer radius, sharpness]; `col` [base, edge, from, to] (the edge colour
+//     mixed in from radius `from` to `to`; base alone: one colour); `eye` [colour, from, to] (the centre, inside
+//     radius from..to), or [colour, from, to, colour2, from2, to2] (a second centre inside); `open`: the share of
+//     its drifts' flowers that open (poppies are few)
+//   umbel: `lobes` [count, inner, outer, sharpness] (the little umbels), `col` [florets, florets in shade, centre]
+//   ear: a grass seed head `body` long in `rows` rows of spikelets, awns `awn` long leaning out by `spread`; `col`
+//     [ripe colour] (green in spring, this in late summer)
+//   thistle: a stalk with spiny leaves, a bulb of bracts under a brush; `col` { bulb, brush, leaf, stalk }
+//   mullein: broad woolly leaves, a spike of flowers and buds; `col` { spike, bud, flower, leaf, stalk }
+//   cushion: a low mound (`w` wide, `h` high) of tiny flowers `dot` apart, `bloom` of them open, on foliage; `col`
+//     [flower, flower dark, foliage dark, foliage light]; a stem of `len` ~3 keeps it on the ground
+const MEADOW_SPECIES = meadowFreeze({
+  daisy: { kind: 'petals', len: 36, w: 15, stem: 1.0, petals: [12, 0.42, 0.96, 0.5], col: ['#fbf8ee', '#e6e2d2', 0.5, 0.3], eye: ['#f0b91e', 0.24, 0.3] },
+  buttercup: { kind: 'petals', len: 44, w: 11, stem: 1.0, petals: [5, 0.55, 0.92, 0.4], col: ['#ffd512'], eye: ['#d99a00', 0.1, 0.24] },
+  violet: { kind: 'petals', len: 52, w: 12, stem: 0.9, petals: [5, 0.4, 0.95, 0.6], col: ['#a887e6', '#7a56c8', 0.9, 0.3], eye: ['#f3e58a', 0.1, 0.24] },
+  cornflower: { kind: 'petals', len: 60, w: 15, stem: 1.1, petals: [9, 0.3, 0.96, 0.9], col: ['#6f93f0', '#4563cc', 0.9, 0.3], eye: ['#3a2a7c', 0.1, 0.24] },
+  wildCarrot: { kind: 'umbel', len: 78, w: 18, stem: 1.3, lobes: [7, 0.66, 0.95, 0.45], col: ['#f6f2e4', '#dcd3b5', '#b7b98a'] },
+  poppy: { kind: 'petals', len: 58, w: 17, stem: 1.2, petals: [4, 0.5, 0.97, 0.3], col: ['#dc2a1c', '#a8160f', 0.55, 0.97], eye: ['#1b1411', 0.2, 0.3, '#56683a', 0.08, 0.12], open: 0.45 },
+  meadowGrass: { kind: 'ear', len: 86, w: 4.4, h: 15, stem: 0.6, body: 10, rows: 8, awn: 4, spread: 0.12, col: ['#b49a55'] },
+  thistle: { kind: 'thistle', len: 118, w: 16, h: 20, stem: 34,
+    col: { bulb: ['#3c5628', '#7d9b57', '#a9b97a'], brush: ['#86309a', '#c978d6'], leaf: ['#3d5a29', '#6f8f48', '#cdd6a8', '#e6e2b4'], stalk: ['#41602c', '#5f8040'] } },
+  mullein: { kind: 'mullein', len: 128, w: 8, h: 46, stem: 40,
+    col: { spike: ['#7b8862', '#99a57f'], bud: ['#7f8a58', '#b9bd7a'], flower: ['#f6d52e', '#d9861c'], leaf: ['#667650', '#96a47c', '#c4cab0', '#c9cfb9'], stalk: ['#97a589', '#6c795f'] } },
+});
+// The meadow: which species fill which role. `drifts`: [species, bias] (drifts of one kind each; a higher bias takes
+// more of the meadow); `ears`: the grass seed head of the tall grass (null: none); `tall`: [the common one, the one
+// of the crests] ([]: none); `field`: the ear sown in MEADOW_FIELDS (wheat; null: none). Each species listed is evaluated in every flower fragment: list only those you want
+const MEADOW_PROFILE = meadowFreeze({
+  name: 'Temperate summer meadow',
+  drifts: [['daisy', 0.07], ['buttercup', -0.02], ['violet', 0], ['cornflower', -0.06], ['wildCarrot', -0.03], ['poppy', -0.14]],
+  ears: 'meadowGrass',
+  tall: ['thistle', 'mullein'],
+});
+// what each archetype needs, and how it stands: upright (along its stem, like an ear); tall (its stem strip faces
+// the viewer and carries leaves, and fades far later)
+const MEADOW_ARCHETYPES = meadowFreeze({
+  petals: { needs: ['len', 'w', 'stem', 'petals', 'col', 'eye'] },
+  umbel: { needs: ['len', 'w', 'stem', 'lobes', 'col'] },
+  ear: { upright: true, needs: ['len', 'w', 'h', 'stem', 'body', 'rows', 'awn', 'spread', 'col'] },
+  thistle: { upright: true, tall: true, needs: ['len', 'w', 'h', 'stem', 'col'] },
+  mullein: { upright: true, tall: true, needs: ['len', 'w', 'h', 'stem', 'col'] },
+  cushion: { upright: true, needs: ['len', 'w', 'h', 'stem', 'col', 'dot', 'bloom'] },
+});
+// The path's bands, out from its centreline (units: 100 per metre): a packed core of half-width `core` (it varies
+// along the path, a swing every `coreAt` or so), its edge wobbling by `wobble` (10 to 30 cm waves); a `margin` of
+// loose soil; then the meadow grows in over `grow`, short and bent outward at first (`short` of its length) and
+// whole `trample` further out. Pebbles from the clump cells: `gravel` [cell, share] on the soil, `stones` [cell,
+// share] along the meadow's edge; both fade out between `fade` (they would shimmer far away). `col`: [lighter,
+// darker] for the packed dirt, the loose soil, the gravel and the stones
+const MEADOW_LANE = Object.freeze({ core: Object.freeze([20, 38]), coreAt: 650, wobble: 7, margin: Object.freeze([10, 30]), grow: 14, trample: 70, short: 0.35,
+  gravel: Object.freeze([7, 0.25]), stones: Object.freeze([24, 0.22]), fade: Object.freeze([500, 1400]),
+  col: meadowFreeze({ dirt: ['#7a6446', '#5c4932'], loose: ['#8a7353', '#6a573e'], gravel: ['#7d7262', '#a39a86'], stones: ['#7e796e', '#a8a294'] }) });
+// Clumps (Ghost of Tsushima): a tuft takes `share` of its height, tint, dryness and lean from its clump cell
+// (meadowCell, `cell` units wide) and the rest from itself, so the tufts of a clump agree and the next clump differs;
+// a clump is taller at its middle (dome) and its tufts lean outward
+// Rules by place (meadowTerrain): tall grass and ears grow in the hollows and keep off the crests [hollow, crest
+// shift of the tall-grass zone]; grass is longer in the hollows and shorter on the crests (len), drier on the crests
+// (dry). reach / depth: how hollows and crests are found (units)
+const FLORA_RULES = Object.freeze({ reach: 900, depth: 15, tall: Object.freeze([0.35, 0.3]), len: 0.3, dry: 0.3 });
+const FLORA_CLUMP = Object.freeze({ cell: 170, share: 0.8, dome: 0.55 });
+// The season: 0 spring, 1 late summer (`start`, the look the colours above were tuned for; the panel's slider moves
+// it). Before `start` the grass turns cooler and lusher, after it yellower (the drier tufts first). straw: the share
+// of dead tufts [spring, late summer], more on the ridges (ground height where they start / are full); brown: how
+// brown the tips get [spring, late summer]
+const FLORA_SEASON = Object.freeze({ start: 0.4, straw: Object.freeze([0.02, 0.3]), ridge: Object.freeze([520, 820]), brown: Object.freeze([0.05, 0.6]) });
+// the plants' light (design.md, Light in the grass). trans: the sun through a blade, added to its direct light, so the
+// sun's shadow dims it too [strength, sharpness, how much the blade's normal bends it]; round: how far a blade's edges
+// turn its normal (x pi), so a flat blade is lit like a stem; mass: how much of the slope's normal a blade takes
+// [near, far], between massAt from the viewer (a sharp blade near, a soft mass far); rough: [root, tip]; ao: how dark
+// the foot of a dense tuft is
+const FLORA_LIGHT = Object.freeze({ trans: Object.freeze([1.0, 2, 0.2]), round: 0.3, mass: Object.freeze([0.6, 0.9]), massAt: Object.freeze([250, 1600]),
+  rough: Object.freeze([0.66, 0.42]), ao: 0.35 });
+// Motes: dust and pollen drifting in the air, catching the low sun ('Meadow Motes': n quads, one mote each). They fill
+// a `tile` square round the near ring's centre, each wrapped into the copy of the tile nearest it while it drifts
+// downwind (`drift` units/s), `low` to `high` over the ground, bobbing; they fade near the camera (`near`), far from it
+// (`far`) and at the square's rim. Drawn as soft dots ADDED onto the image: `sunK` bright against the sun, `baseK` with
+// it behind the camera; `size` in world units. n must match the mesh (a load check compares them)
+const MEADOW_MOTES = Object.freeze({ n: 300, tile: 2400, low: 10, high: 260, size: Object.freeze([5, 12]), drift: 16, near: Object.freeze([30, 110]),
+  far: Object.freeze([1400, 2400]), col: Object.freeze([1.0, 0.86, 0.55]), sunK: 4, baseK: 1.1 }); // (a golden-hour scene with a darker sky reads at half the size and baseK 0.45)
+
+// =============================== COMPUTED at load (never mixed with the settings) ===============================
+const MEADOW_STATE = { sun: null, sunDist: 4000, origin: [0, 0], gpuRefused: false }; // sun: unit vector toward the sun; sunDist: the light's distance from the origin
+// TSL uniform handles (made by the first material factory, written every frame), all world xz:
+//   cam: the viewer; head: its heading (unit); focus: the near ring's centre; foot: where plants are pushed aside;
+//   origin / originPrev: the world point at the scene origin this frame / last frame (floating origin); now: seconds;
+//   sun: the unit vector toward the sun (moved by the sun panel); season: 0 spring to 1 late summer (the panel)
+const MEADOW_U = {};
+
+// ---------------- Small JS helpers ----------------
+// a rate of time (rad/s) rounded to a whole number of cycles per wind period; the clock, wrapped at the period
+const meadowRate = (perSecond) => (2 * Math.PI * Math.max(1, Math.round((perSecond * MEADOW_WIND.period) / (2 * Math.PI)))) / MEADOW_WIND.period;
+const meadowClock = (sec) => sec % MEADOW_WIND.period;
+const meadowSs = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const meadowClamp = (x, a, b) => Math.min(b, Math.max(a, x));
+function meadowPathAt(th) {
+  const P = MEADOW_PATH, r = P.r + P.a2 * Math.sin(2 * th + P.p2) + P.a3 * Math.sin(3 * th + P.p3);
+  return [r * Math.cos(th), r * Math.sin(th)];
+}
+// how much meadow grows at world (x, z), 0 (mown) to 1. Anything else that must stay clear (a building, a pond...)
+// multiplies in here AND in meadowGroundAt's dens, with a margin wider than a tall grass's lean
+function meadowDensity(x, z) {
+  let d = meadowLaneBands(meadowNum(x), meadowNum(z)).dens.v;
+  if (!MEADOW_WORLD.infinite) d *= meadowSs(MEADOW_GROUND.edge[0], MEADOW_GROUND.edge[1], Math.max(Math.abs(x), Math.abs(z)));
+  return d;
+}
+// settings objects frozen all the way down (a species' arrays too)
+function meadowFreeze(o) { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.values(o).forEach(meadowFreeze); Object.freeze(o); } return o; }
+// The profile as kind numbers: the drifts first (0, 1, ...), then the ear, then the tall ones. problems: what is
+// wrong with it (a missing species or field, a species in a role its archetype cannot fill)
+function meadowKinds(P = MEADOW_PROFILE) {
+  const kinds = [], problems = [];
+  const add = (name, role) => {
+    const sp = MEADOW_SPECIES[name], arch = sp && MEADOW_ARCHETYPES[sp.kind];
+    if (!sp) problems.push(`${role}: no species '${name}' in MEADOW_SPECIES`);
+    else if (!arch) problems.push(`${name}: no archetype '${sp.kind}'`);
+    else for (const f of arch.needs) if (sp[f] === undefined) problems.push(`${name}: no '${f}' (archetype ${sp.kind} needs it)`);
+    kinds.push({ name, sp: sp || {}, arch: arch || {} });
+    return kinds.length - 1;
+  };
+  const drifts = (P.drifts || []).map(([name, bias]) => ({ k: add(name, 'drifts'), bias }));
+  if (!drifts.length) problems.push('the profile has no drifts');
+  const ear = P.ears ? add(P.ears, 'ears') : -1, tall = (P.tall || []).map((name) => add(name, 'tall')), field = P.field ? add(P.field, 'field') : -1;
+  if (field >= 0 && kinds[field].sp.kind && kinds[field].sp.kind !== 'ear') problems.push(`field: '${P.field}' is not an ear`);
+  if (field >= 0 && !(MEADOW_FIELDS.share > 0)) problems.push('field: a field species but MEADOW_FIELDS.share is 0');
+  if (ear >= 0 && kinds[ear].sp.kind && kinds[ear].sp.kind !== 'ear') problems.push(`ears: '${P.ears}' is not an ear`);
+  for (const k of tall) if (kinds[k].sp.kind && !kinds[k].arch.tall) problems.push(`tall: '${kinds[k].name}' is not a tall archetype`);
+  for (const d of drifts) if (kinds[d.k].arch.upright && kinds[d.k].sp.kind !== 'cushion') problems.push(`drifts: '${kinds[d.k].name}' stands upright: it belongs in ears or tall`);
+  if (tall.length > 2) problems.push('tall: at most two species (the common one, the one of the crests)');
+  if (kinds.length > 12) problems.push(`${kinds.length} species: at most 12 (each one is evaluated in every flower fragment)`);
+  return { kinds, drifts, ear, tall, field, problems };
+}
+function meadowAlert(lines) {
+  const el = document.getElementById('meadow-alert');
+  if (el) { el.style.display = 'block'; el.textContent += (el.textContent ? '\n' : '') + lines.join('\n'); }
+}
+function meadowVec(p) { if (!p) return [0, 0, 0]; return Array.isArray(p) ? p : [p.x, p.y, p.z]; } // (bridge snapshots give arrays)
+
+// ---------------- TSL helpers ----------------
+// The ground at world xz p (a vec2 node): its height, how much meadow grows there, the path's bands (full: with
+// their wobble), its normal (built only if used)
+function meadowGroundAt(t, p, full = true) {
+  const y = meadowHill(p.x, p.y), e = 20, lane = meadowLaneBands(p.x, p.y, full);
+  let dens = lane.dens;
+  if (!MEADOW_WORLD.infinite) dens = dens.mul(t.smoothstep(MEADOW_GROUND.edge[0], MEADOW_GROUND.edge[1], t.max(t.abs(p.x), t.abs(p.y))));
+  const field = MEADOW_FIELDS.share > 0 ? meadowField(p.x, p.y).mul(lane.dens) : t.float(0); // (fields keep off the path)
+  return { y, dens, lane, field, n: t.normalize(t.vec3(y.sub(meadowHill(p.x.add(e), p.y)), e, y.sub(meadowHill(p.x, p.y.add(e))))) };
+}
+// world -> the scene's local space (the floating origin; identity in a bounded world)
+const meadowLocal = (t, w) => t.vec3(w).sub(t.vec3(MEADOW_U.origin.x, 0, MEADOW_U.origin.y));
+// Every material that places its own vertices goes through this: the renderer measures motion for TAA from
+// positionPrevious, and without it every plant is reprojected from the origin (ghosting, flicker when moving). The
+// previous position is the same world point against last frame's origin, so a moving origin does not ghost either.
+function tslPlaced(t, w) {
+  if (!t.positionPrevious || !t.Fn) { meadowAlert(['tsl.positionPrevious is missing: the meadow would ghost under TAA']); throw new Error('tsl.positionPrevious is missing'); }
+  return t.Fn((builder) => {
+    const q = t.vec3(w).toVar();
+    if (builder && builder.needsPreviousData && builder.needsPreviousData()) t.positionPrevious.assign(q.sub(t.vec3(MEADOW_U.originPrev.x, 0, MEADOW_U.originPrev.y)));
+    return q.sub(t.vec3(MEADOW_U.origin.x, 0, MEADOW_U.origin.y));
+  })();
+}
+function meadowNoise(t) {
+  const hash = (q) => {
+    let p3 = t.fract(t.vec3(q.x, q.y, q.x).add(11).mul(t.vec3(0.1031, 0.103, 0.0973)));
+    p3 = p3.add(t.dot(p3, p3.yzx.add(33.33)));
+    return t.fract(p3.x.add(p3.y).mul(p3.z));
+  };
+  const vnoise = (q) => {
+    const i = t.floor(q), f = t.fract(q), w = f.mul(f).mul(t.float(3).sub(f.mul(2)));
+    const a = hash(i), b = hash(i.add(t.vec2(1, 0))), c = hash(i.add(t.vec2(0, 1))), d = hash(i.add(t.vec2(1, 1)));
+    return t.mix(t.mix(a, b, w.x), t.mix(c, d, w.x), w.y);
+  };
+  const h1 = (k) => t.fract(t.sin(k.mul(12.9898).add(4.1)).mul(43758.5453));
+  return { h1, vnoise };
+}
+// The tall-grass zone at world xz p (vec2): a broad noise, raised in the hollows and lowered on the crests. Read by
+// the grass (tall tufts) and the flowers (ears), so ears stand in tall grass. Also returns the terrain
+function meadowTall(t, PT, p) {
+  const T = meadowTerrain(p.x, p.y), R = FLORA_RULES;
+  return { zone: PT.vnoise(p.div(520).add(3.1)).add(T.hollow.mul(R.tall[0])).sub(T.ridge.mul(R.tall[1])), terrain: T };
+}
+// The wind at world xz p (vec2): meadowGust, the gust bands only (the same for every plant at a place), and
+// meadowWind, a plant's push downwind (random r in [0, 1)): the gust plus a flutter. Around MEADOW_WIND.lean. Gust
+// bands travel downwind, curving, in groups that build and fade; their strength varies over the field but stays put.
+// Every rate of time goes through meadowRate (loop-safe)
+function meadowGust(t, PT, T, p) {
+  const W = MEADOW_WIND, wd = t.vec2(W.dir[0], W.dir[1]), patch = PT.vnoise(p.div(W.patch)).mul(0.9).add(0.55), wob = PT.vnoise(p.div(W.curve[0])).mul(W.curve[1]);
+  const kg = (2 * Math.PI) / W.groups[0], group = t.sin(t.dot(wd, p).mul(kg).sub(T.mul(meadowRate(kg * W.groups[1])))).mul(0.45).add(0.65);
+  let g = t.float(0);
+  for (const [len, speed, amp, ang] of W.waves) {
+    const a = Math.atan2(W.dir[1], W.dir[0]) + (ang * Math.PI) / 180, k = (2 * Math.PI) / len;
+    g = g.add(t.sin(t.dot(t.vec2(Math.cos(a), Math.sin(a)), p).mul(k).sub(T.mul(meadowRate(k * speed))).add(wob)).mul(amp));
+  }
+  return g.mul(patch).mul(group).add(W.lean);
+}
+function meadowFlutter(t, T, p, r) {
+  const W = MEADOW_WIND, wd = t.vec2(W.dir[0], W.dir[1]);
+  return t.sin(T.mul(meadowRate(W.flutter[0])).add(r.mul(6.28)).add(t.dot(wd, p).mul(0.05))).mul(W.flutter[1]);
+}
+function meadowWind(t, PT, T, p, r) {
+  return meadowGust(t, PT, T, p).add(meadowFlutter(t, T, p, r));
+}
+// The viewer comes from uniforms, never from tsl.cameraPosition: in the shadow pass cameraPosition is the light's
+// camera, and windows centred on it would put plants (and their shadows) somewhere else.
+function meadowUniforms(three) {
+  const t = three.tsl, V2 = (x, y) => t.uniform(new three.Vector2(x, y));
+  MEADOW_U.cam = MEADOW_U.cam || V2(0, 0);
+  MEADOW_U.head = MEADOW_U.head || V2(0, 1);
+  MEADOW_U.focus = MEADOW_U.focus || V2(0, 600);
+  MEADOW_U.foot = MEADOW_U.foot || V2(1e6, 1e6);
+  MEADOW_U.origin = MEADOW_U.origin || V2(0, 0);
+  MEADOW_U.originPrev = MEADOW_U.originPrev || V2(0, 0);
+  MEADOW_U.now = MEADOW_U.now || t.uniform(0);
+  MEADOW_U.turf = MEADOW_U.turf || t.uniform(new three.Color(MEADOW_TURF));
+  MEADOW_U.season = MEADOW_U.season || t.uniform(FLORA_SEASON.start);
+  MEADOW_U.sun = MEADOW_U.sun || t.uniform(new three.Vector3(...(MEADOW_STATE.sun || [0.9, 0.34, 0.24])));
+  return MEADOW_U;
+}
+
+// ---------------- The ground: follows the camera (grid-snapped), turf, the meadow's tint, the worn path ----------------
+const groundMat = (three) => {
+  const t = three.tsl, PT = meadowNoise(t), U = meadowUniforms(three), m = new three.MeshStandardNodeMaterial(), vary = (n) => (t.varying ? t.varying(n) : n);
+  // the mesh's own grid, shifted by whole cells to stay under the origin (a whole-cell shift keeps every vertex on the
+  // same world lattice: the ground never swims), its height evaluated in the shader
+  const step = (2 * MEADOW_GROUND.half) / MEADOW_GROUND.nseg, snap = t.floor(U.origin.div(step)).mul(step);
+  // an infinite world's ground ends `half` away; a sky's dark lower half would show below it. Its outermost ring of
+  // vertices goes `skirt` times further out: a skirt to the horizon, wholly in the fog (no mesh to add)
+  const rim = MEADOW_WORLD.infinite ? t.step(MEADOW_GROUND.half - 1, t.max(t.abs(t.positionLocal.x), t.abs(t.positionLocal.z))) : t.float(0);
+  const wxz = t.positionLocal.xz.mul(t.mix(t.float(1), t.float(MEADOW_GROUND.skirt), rim)).add(snap), H = meadowGroundAt(t, wxz);
+  m.positionNode = tslPlaced(t, t.vec3(wxz.x, H.y, wxz.y));
+  const wp = vary(wxz), nW = vary(H.n);
+  m.normalNode = t.normalize(t.cameraViewMatrix.mul(t.vec4(nW, 0)).xyz);
+  const n1 = PT.vnoise(wp.div(380)), n2 = PT.vnoise(wp.div(95).add(7.3)), n3 = PT.vnoise(wp.div(1400).add(3.1));
+  const G = meadowGroundAt(t, wp);
+  let col = U.turf.mul(n1.mul(0.22).add(0.86)).mul(n2.mul(0.12).add(0.94));
+  col = t.mix(col, U.turf.mul(t.vec3(1.28, 1.18, 0.86)), n3.mul(0.25)); // drier patches
+  col = t.mix(col, U.turf.mul(t.vec3(1.22, 1.2, 0.9)), G.dens.mul(0.55)); // the unmown meadow, seen from afar
+  if (MEADOW_FIELDS.share > 0) col = t.mix(col, t.uniform(new three.Color(MEADOW_FIELDS.col)).mul(n2.mul(0.2).add(0.62)), G.field); // a field's stubble
+  // the path, out from its centreline: a packed core (a worn trough, faint ruts, grit), loose soil in clods, a
+  // trampled band (flattened, paler grass), then the meadow. Gravel and stones are clump cells (meadowCell) with a
+  // dome of relief and a contact shadow; they fade out with distance
+  const UC = (hex) => t.uniform(new three.Color(hex)), LK = MEADOW_LANE, LB = G.lane, ld = LB.d;
+  // only near the path (a branch: the rest of the ground skips all of it)
+  const reach = LK.core[1] + LK.wobble + LK.margin[1] + LK.trample + 10;
+  // a pebble's relief, lit by the sun in its colour: a dome over its cell radius R (in cells of `cell` units)
+  const dome = (cx, cz, R, cell) => { const o = t.vec2(wp.x.sub(cx), wp.y.sub(cz)).div(R.mul(cell)), h = t.sqrt(t.max(t.float(1).sub(t.dot(o, o)), 0));
+    return t.max(t.dot(t.normalize(t.vec3(o.x, h.add(0.4), o.y)), U.sun), 0).mul(0.4).add(0.55); };
+  const col0 = col; // (the Fn's body runs later, at build time: by then `col` is reassigned)
+  col = t.Fn(() => {
+    const out = t.vec3(col0).toVar();
+    t.If(ld.lessThan(reach), () => {
+      const near = t.float(1).sub(t.smoothstep(LK.fade[0], LK.fade[1], t.length(wp.sub(U.cam))));
+      const core = t.float(1).sub(t.smoothstep(LB.edge.sub(2), LB.edge.add(2), ld)), soil = t.float(1).sub(t.smoothstep(LB.grows.sub(3), LB.grows.add(4), ld));
+      const clod = PT.vnoise(wp.div(5.5).add(13.0)), grit = PT.vnoise(wp.div(3.1).add(5.0)).mul(0.6).add(PT.vnoise(wp.div(9.0).add(2.0)).mul(0.4));
+      const trough = t.float(1).sub(t.smoothstep(0, LB.edge.mul(0.45), ld)), rq = ld.div(LB.edge).sub(0.62).div(0.12), rut = t.exp(rq.mul(rq).negate());
+      const dirt = t.mix(UC(LK.col.dirt[0]), UC(LK.col.dirt[1]), t.min(trough.mul(0.6).add(rut.mul(0.3)), 1)).mul(grit.mul(0.14).add(0.93));
+      const loose = t.mix(UC(LK.col.loose[0]), UC(LK.col.loose[1]), t.smoothstep(0.45, 0.65, clod)).mul(grit.mul(0.14).add(0.93));
+      const GV = meadowCell(wp.x, wp.y, LK.gravel[0]), gR = GV.id.mul(0.14).add(0.16);
+      const pebble = t.float(1).sub(t.smoothstep(gR.sub(0.05), gR, GV.d)).mul(t.step(GV.id.mul(7.3).fract(), t.mix(t.float(LK.gravel[1] * 0.5), t.float(LK.gravel[1]), core))).mul(soil).mul(near);
+      const ST = meadowCell(wp.x, wp.y, LK.stones[0]), sR = ST.id.mul(0.14).add(0.22);
+      const sOn = t.step(ST.id.mul(5.9).fract(), t.float(1).sub(t.smoothstep(6, 26, t.abs(meadowLaneDist(ST.x, ST.z).sub(LB.grows)))).mul(LK.stones[1])).mul(near);
+      const stone = t.float(1).sub(t.smoothstep(sR.sub(0.04), sR, ST.d)).mul(sOn), sShadow = t.float(1).sub(t.smoothstep(sR, sR.add(0.12), ST.d)).mul(sOn).mul(t.float(1).sub(stone));
+      let c = t.mix(out, U.turf.mul(t.vec3(1.22, 1.15, 0.76)).mul(clod.mul(0.15).add(0.9)), t.float(1).sub(soil).mul(t.float(1).sub(LB.trample)).mul(0.7));
+      c = t.mix(c, t.mix(loose, dirt, core), soil);
+      c = t.mix(c, t.mix(UC(LK.col.gravel[0]), UC(LK.col.gravel[1]), GV.id.mul(13.7).fract()).mul(dome(GV.x, GV.z, gR, LK.gravel[0])), pebble.mul(0.85));
+      c = t.mix(c, t.mix(UC(LK.col.stones[0]), UC(LK.col.stones[1]), ST.id.mul(11.3).fract()).mul(dome(ST.x, ST.z, sR, LK.stones[0])), stone).mul(t.float(1).sub(sShadow.mul(0.4)));
+      out.assign(c);
+    });
+    return out;
+  })();
+  const ridge = t.smoothstep(FLORA_SEASON.ridge[0], FLORA_SEASON.ridge[1], G.y);
+  const S0 = FLORA_SEASON.start, gSpring = t.max(t.float(S0).sub(U.season), 0).div(S0), gSummer = t.max(U.season.sub(S0), 0).div(1 - S0);
+  col = t.mix(t.mix(col, col.mul(t.vec3(0.92, 1.07, 0.9)), gSpring.mul(0.5)), col.mul(t.vec3(1.22, 1.08, 0.72)), gSummer.mul(ridge.mul(0.4).add(0.6))); // the season: lusher in spring, dry in late summer, the ridges first
+  m.colorNode = col; m.roughnessNode = t.float(0.95); m.metalnessNode = t.float(0);
+  return m;
+};
+
+// ---------------- The plants ----------------
+// A standard material whose direct light also passes through the surface. The term is added in the lighting model,
+// where the light's colour already carries the sun's shadow: a blade in shadow does not glow. transNode: the colour
+// let through (0: none). three exports no lighting-model class: the standard material's own is taken from an instance.
+let meadowTransClass = null;
+function meadowTranslucent(three) {
+  if (!meadowTransClass) {
+    const t = three.tsl, L = FLORA_LIGHT.trans, Lit = Object.getPrototypeOf(new three.MeshStandardNodeMaterial().setupLightingModel()).constructor;
+    class Model extends Lit {
+      constructor(mat) { super(); this.mat = mat; }
+      direct(d, builder) {
+        if (this.mat.transNode) {
+          const h = t.normalize(d.lightDirection.add(t.normalView.mul(L[2])));
+          const s = t.pow(t.saturate(t.dot(t.positionViewDirection, h.negate())), L[1]);
+          d.reflectedLight.directDiffuse.addAssign(this.mat.transNode.mul(s).mul(d.lightColor));
+        }
+        super.direct(d, builder);
+      }
+    }
+    meadowTransClass = class extends three.MeshStandardNodeMaterial { setupLightingModel() { return new Model(this); } };
+  }
+  const m = new meadowTransClass(); m.transNode = null;
+  return m;
+}
+
+function floraMaterials() {
+  // what every plant shares: the ground, its ring's window, the wind. distant: a ring (FLORA_FAR / FLORA_HORIZON /
+  // FLORA_FLOWERS) or null for the near ring; whole: the flowers' window, which includes the near ring
+  const setup = (three, salt, distant, whole) => {
+    const t = three.tsl, PT = meadowNoise(t), UC = (hex) => t.uniform(new three.Color(hex)), U = meadowUniforms(three);
+    const T = U.now, vary = (n) => (t.varying ? t.varying(n) : n);
+    const camW = U.cam, ahead = U.head;
+    const cenNear = U.focus, cenFar = camW.add(ahead.mul(FLORA_FAR.ahead));
+    const ring = distant, cen = ring ? camW.add(ahead.mul(ring.ahead)) : cenNear, TILE = ring ? ring.tile : FLORA_TILE;
+    // how far out of a square window a point is: 0 at its centre, 1 at its edge (the 4-norm: rounded corners)
+    const outOf = (v, half) => { const x2 = v.x.mul(v.x), y2 = v.y.mul(v.y); return t.pow(x2.mul(x2).add(y2.mul(y2)), 0.25).div(half); };
+    // a plant's spot: its home in the tile, taken in the copy of the tile nearest the window's centre (it never
+    // slides); edge: 1 where it stands whole, 0 where it is gone; shade: how much shadow it casts
+    const spot = (k) => {
+      const p0 = t.vec2(PT.h1(k.add(salt)), PT.h1(k.add(salt + 31.7))).mul(TILE), rel = t.fract(p0.sub(cen).div(TILE).add(0.5)).sub(0.5).mul(TILE), root = cen.add(rel);
+      const E = ring ? ring.edge : FLORA_EDGE, inside = t.float(1).sub(t.smoothstep(E[0], E[1], outOf(rel, TILE / 2)));
+      const inNear = outOf(root.sub(cenNear), FLORA_TILE / 2);
+      const past = ring === FLORA_HORIZON ? t.smoothstep(FLORA_FAR.edge[0], FLORA_FAR.edge[1], outOf(root.sub(cenFar), FLORA_FAR.tile / 2)) : t.smoothstep(FLORA_EDGE[0], FLORA_EDGE[1], inNear);
+      return { root, edge: distant && !whole ? inside.mul(past) : inside, shade: t.float(1).sub(t.smoothstep(FLORA_SHADE[0], FLORA_SHADE[1], inNear)) };
+    };
+    const ground = (p, full = false) => meadowGroundAt(t, p, full); // full path bands: the near ring only
+    // one wind for the whole meadow: broad gusts drifting downwind, a wave through them, a finer flutter
+    const wd = t.vec2(MEADOW_WIND.dir[0], MEADOW_WIND.dir[1]), wind = (p, r) => meadowWind(t, PT, T, p, r);
+    // a curve from the root, through `up`, to `tip`, kept `len` long; the point and the tangent at v
+    const curve = (up, tip, len, v) => {
+      const leg = tip.sub(up), k = len.div(t.max(t.length(tip).mul(2).add(t.length(up)).add(t.length(leg)).div(3), 0.01)), a = up.mul(k), b = a.add(leg.mul(k));
+      const u = t.float(1).sub(v);
+      return { p: a.mul(u.mul(v).mul(2)).add(b.mul(v.mul(v))), tan: a.mul(u.mul(2)).add(b.sub(a).mul(v.mul(2))) };
+    };
+    const view = t.normalize(t.positionWorld.sub(t.cameraPosition));
+    // how much of the turf's colour a plant takes with distance (one curve for all rings, so they agree where they cross)
+    const melt = (dCam, k) => (distant && !whole ? t.max(t.smoothstep(900, 1500, dCam).mul(k), t.smoothstep(FLORA_MELT[0], FLORA_MELT[1], dCam).mul(FLORA_MELT[2]))
+      : distant ? t.max(t.smoothstep(900, 1500, dCam).mul(k), t.smoothstep(FLORA_FLOWERS.melt[0], FLORA_FLOWERS.melt[1], dCam).mul(FLORA_FLOWERS.melt[2])) : t.smoothstep(900, 1500, dCam).mul(k));
+    return { t, PT, UC, T, vary, camW, spot, ground, wind, wd, curve, view, melt, turf: U.turf, foot: U.foot, season: U.season };
+  };
+  const grassMat = (n, distant) => (three) => {
+    const F = setup(three, 7.3 + n * 113.7, distant), { t, PT, UC, vary } = F, m = meadowTranslucent(three), L = FLORA_LIGHT, BLADES = distant ? distant.blades : FLORA_BLADES;
+    const ux = t.uv().x, id = t.floor(ux), side = t.step(0.5, ux.sub(id)).mul(2).sub(1), v = t.uv().y;
+    const tuft = t.floor(id.div(BLADES)), nb = id.sub(tuft.mul(BLADES)), S = F.spot(tuft);
+    const r1 = PT.h1(tuft.add(55.1 + n)), r2 = PT.h1(tuft.add(91.7 + n)), b1 = PT.h1(id.add(3.3)), b2 = PT.h1(id.add(7.7)), b3 = PT.h1(id.add(15.1));
+    const G = F.ground(S.root, !distant), dens = G.dens, dCam = t.length(S.root.sub(F.camW));
+    // the tuft's kind: tall grass in ear where a broad noise says so, a few broad-leaved rosettes, fine grass else
+    const TZ = meadowTall(t, PT, S.root), tallZone = TZ.zone, tall = t.max(t.step(r1, tallZone.sub(0.5).mul(0.5).add(FLORA_GRASS.tall)), t.step(0.5, G.field)), broad = distant ? t.float(0) : t.step(0.93, r1).mul(t.float(1).sub(tall));
+    // its clump: a tuft takes FLORA_CLUMP.share of its looks from its cell (cr: the cell's own randoms). Only the near
+    // ring has clumps (they read up to about 12 m); an outer-ring tuft is its own clump, of average size (cheaper)
+    const CL = distant ? { id: meadowHash(tuft.add(71.3 + n)), d: t.float(0.4), x: S.root.x, z: S.root.y } : meadowCell(S.root.x, S.root.y, FLORA_CLUMP.cell);
+    const K = FLORA_CLUMP.share, cr = (s) => meadowHash(CL.id.mul(97.3).add(s));
+    const clump = t.mix(PT.vnoise(S.root.div(115).add(17.0)), cr(1.1), K), FS = FLORA_SEASON, season = F.season;
+    // dryness: patches, the season, the ridges; straw: whole dead tufts, mostly whole clumps, more on the ridges
+    const ridge = t.smoothstep(FS.ridge[0], FS.ridge[1], G.y);
+    const dry = t.clamp(t.mix(PT.vnoise(S.root.div(260).add(41.0)), cr(3.3), K).add(season.sub(0.4).mul(0.6)).add(ridge.mul(0.25)).add(TZ.terrain.ridge.mul(FLORA_RULES.dry)), 0, 1);
+    const strawShare = t.mix(t.float(FS.straw[0]), t.float(FS.straw[1]), season).mul(ridge.mul(1.2).add(0.6));
+    const straw = t.step(t.float(1).sub(strawShare), t.mix(meadowHash(tuft.add(23.9 + n)), cr(2.2), K)).mul(t.float(1).sub(broad));
+    // fewer blades far away, the survivors wider (an outer ring: its own `wide`); a blade past the count shrinks away
+    // over one blade's worth of distance instead of popping, so no ring of change follows the viewer; none where the meadow
+    // does not grow, or at the window's edge
+    const lod = distant ? t.mix(t.float(distant.keep[0]), t.float(distant.keep[1]), t.smoothstep(distant.wideAt[0], distant.wideAt[1], dCam)) : t.mix(t.float(1), t.float(0.5), t.smoothstep(800, 1500, dCam));
+    const on = t.step(r2, dens.mul(0.94).add(0.02)).mul(t.clamp(lod.mul(BLADES).sub(nb), 0, 1)).mul(t.step(0.02, dens)).mul(t.step(0.01, S.edge));
+    const len = t.mix(t.mix(t.float(FLORA_GRASS.len[0]), t.float(FLORA_GRASS.len[1]), tall), t.float(19), broad).mul(t.mix(t.float(1), t.float(MEADOW_FIELDS.len), G.field)).mul(clump.mul(0.7).add(0.62)).mul(t.float(1).sub(t.min(CL.d, 1).mul(CL.d).mul(FLORA_CLUMP.dome))).mul(b1.mul(0.5).add(0.75)).mul(t.sqrt(dens).mul(0.6).add(0.4)).mul(TZ.terrain.hollow.sub(TZ.terrain.ridge).mul(FLORA_RULES.len).add(1)).mul(t.mix(t.float(MEADOW_LANE.short), t.float(1), G.lane.trample)).mul(S.edge).mul(on).mul(distant ? distant.tall : 1);
+    const wide = t.mix(t.mix(t.float(3.4), t.float(2.5), tall), t.float(6), broad).mul(t.mix(t.float(1), t.float(0.6), G.field)).div(distant ? 1 : t.pow(lod, 0.8)).mul(distant ? t.mix(t.float(distant.wide[0]), t.float(distant.wide[1]), t.smoothstep(distant.wideAt[0], distant.wideAt[1], dCam)) : 1);
+    // the blade: out from the tuft's middle, leaning the way its tuft leans: mostly away from its clump's middle
+    const a = b2.mul(6.2832), tuftLean = PT.vnoise(S.root.div(190).add(9.0)).mul(6.2832);
+    const fromMid = S.root.sub(t.vec2(CL.x, CL.z)), leanDir = t.mix(t.vec2(t.cos(tuftLean), t.sin(tuftLean)), fromMid.div(t.length(fromMid).add(1)), K);
+    const out = t.normalize(t.vec2(t.cos(a), t.sin(a)).add(leanDir.mul(0.55)));
+    const root = S.root.add(t.vec2(t.cos(a), t.sin(a)).mul(t.sqrt(b3).mul(t.mix(t.float(19), t.float(8), tall)).mul(distant ? distant.spread : 1)));
+    const lean = t.mix(t.mix(b1.mul(0.4).add(0.3), b1.mul(0.25).add(0.12), tall), b1.mul(0.4).add(0.6), broad).mul(t.mix(t.float(1), t.float(0.4), G.field)); // (a field stands straight)
+    const band = meadowGust(t, PT, F.T, root), gust = band.add(meadowFlutter(t, F.T, root, b2)), away = root.sub(F.foot), far = t.length(away).add(0.001), push = away.div(far).mul(t.float(1).sub(t.smoothstep(28, 95, far)));
+    // trampled: bent outward, away from the path, flatter the nearer it grows
+    const laneLean = distant ? t.vec2(0, 0) : t.vec2(G.lane.ox, G.lane.oz).mul(t.float(1).sub(G.lane.trample).mul(1.1));
+    const bendH = out.mul(lean).add(F.wd.mul(gust).mul(t.mix(t.float(0.36), t.float(0.5), tall)).mul(t.float(1).sub(broad.mul(0.7)))).add(push.mul(0.9)).add(laneLean);
+    const up = t.vec3(out.x.mul(lean).mul(0.1), 0.62, out.y.mul(lean).mul(0.1)).mul(len), tip = t.vec3(bendH.x, t.float(1).sub(t.length(push).mul(0.45)).sub(t.length(laneLean).mul(0.3)), bendH.y).mul(len);
+    const C = F.curve(up, tip, len, v);
+    // its width along it: a fine blade tapers to a point, a tall one carries an ear, a broad leaf is widest mid-way
+    const taper = t.mix(t.float(1), t.float(0.04), t.pow(v, 1.6)), ear = t.smoothstep(0.7, 0.84, v).mul(t.float(1).sub(t.smoothstep(0.9, 1, v))).mul(2.1);
+    const leaf = t.pow(t.sin(v.mul(0.9).add(0.1).mul(3.1416)), 1.3);
+    const w = wide.mul(t.mix(t.mix(taper, taper.add(ear), tall), leaf, broad)).mul(0.5);
+    const sv = t.vec3(out.y.negate(), 0, out.x), gy = G.y.sub(FLORA_SINK);
+    m.positionNode = tslPlaced(t, t.vec3(root.x, gy, root.y).add(C.p).add(sv.mul(side).mul(w)));
+    // shadows: none for the outer rings; the near ring's plants shrink toward their root in the shadow pass only
+    m.castShadowPositionNode = distant ? t.vec3(0, 0, 0) : meadowLocal(t, t.vec3(root.x, gy, root.y).add(C.p.add(sv.mul(side).mul(w)).mul(S.shade)));
+    // the normal: the blade's own, turned toward the viewer and rounded across its width (its edges lean outward, like
+    // a stem's), then blended toward the slope's with distance: a sharp blade near, one soft mass far
+    // (the per-blade values reach the fragment stage packed four to a vec4: WebGPU allows 16 vertex outputs, and
+    // three gives every varying its own; one more scalar varying per value would soon pass that)
+    const massV = t.mix(t.float(L.mass[0]), t.float(L.mass[1]), t.smoothstep(L.massAt[0], L.massAt[1], dCam));
+    const VA = vary(t.vec4(G.n, F.melt(dCam, 0.55))), VB = vary(t.vec4(t.normalize(t.cross(sv, t.normalize(C.tan))), straw));
+    const VC = vary(t.vec4(sv.x, sv.z, side, massV)), VD = vary(t.vec4(tall, dens, dry, dCam));
+    const gN = VA.xyz, bN = VB.xyz, sN = t.vec3(VC.x, 0, VC.y), across = VC.z;
+    const bF = t.normalize(bN).mul(t.step(0, t.dot(bN, F.view.negate())).mul(2).sub(1)), th = across.mul(L.round * Math.PI);
+    const nR = t.normalize(bF.mul(t.cos(th)).add(t.normalize(sN).mul(t.sin(th))));
+    const mass = VC.w;
+    m.normalNode = t.normalize(t.cameraViewMatrix.mul(t.vec4(t.normalize(t.mix(nR, gN, mass)), 0)).xyz);
+    // colour: from the turf's own colour at the root to the blade's at the tip; every colour is the turf's, lightened and yellowed
+    const tipCol = (t.mix(t.mix(t.mix(F.turf.mul(t.vec3(1.0, 1.04, 0.92)), F.turf.mul(t.vec3(1.34, 1.3, 0.95)), clump), t.mix(F.turf.mul(t.vec3(1.3, 1.24, 0.9)), F.turf.mul(t.vec3(1.75, 1.5, 1.05)), dry), tall.mul(0.6).add(dry.mul(0.08))), F.turf.mul(t.vec3(0.82, 0.95, 0.8)), broad).mul(b1.mul(0.22).add(0.9)));
+    // straw: pale or brown dead tufts, the whole blade
+    const strawCol = t.mix(F.turf.mul(t.vec3(1.9, 1.6, 1.02)), F.turf.mul(t.vec3(1.4, 1.1, 0.72)), cr(4.4)).mul(b1.mul(0.2).add(0.9));
+    const spring = t.max(t.float(FS.start).sub(season), 0).div(FS.start), summer = t.max(season.sub(FS.start), 0).div(1 - FS.start);
+    const seasonCol = t.mix(t.mix(tipCol, tipCol.mul(t.vec3(0.88, 1.1, 0.86)), spring), tipCol.mul(t.vec3(1.32, 1.08, 0.62)), t.min(summer.mul(dry.mul(0.8).add(0.6)), 1));
+    const tipColS = vary(t.mix(t.mix(seasonCol, strawCol, straw), t.uniform(new three.Color(MEADOW_FIELDS.col)).mul(b1.mul(0.2).add(0.9)), G.field)), isStraw = VB.w, gustV = vary(t.smoothstep(0.05, 0.5, band.sub(MEADOW_WIND.lean)));
+    const fade = VA.w, isTall = VD.x;
+    const base = t.mix(t.mix(F.turf.mul(0.7), tipColS.mul(0.75), isStraw.mul(0.7)), tipColS.mul(0.62), t.smoothstep(0, 0.3, v));
+    let col = t.mix(base, tipColS, t.smoothstep(0.1, 0.8, v));
+    // the blade itself, near the viewer: a darker midrib, lighter edges, a browned tip (more as the season goes on)
+    const ax = t.abs(across), near = t.float(1).sub(t.smoothstep(600, 1400, VD.w));
+    col = col.mul(t.mix(t.float(1), t.mix(t.float(0.84), t.float(1), t.smoothstep(0.04, 0.3, ax)).mul(t.smoothstep(0.65, 1, ax).mul(0.1).add(1)), near));
+    const brown = t.smoothstep(0.82, 1, v).mul(t.mix(t.float(FS.brown[0]), t.float(FS.brown[1]), season)).mul(VD.z.mul(0.6).add(0.4));
+    col = t.mix(col, F.turf.mul(t.vec3(1.25, 0.95, 0.62)), brown);
+    col = t.mix(col, UC(FLORA_GRASS.ear), t.smoothstep(0.7, 0.82, v).mul(isTall).mul(0.8)); // the ear
+    // the foot of a dense tuft is dark (ao = mix(1 - k x density, 1, v^2)), which anchors the grass in the ground
+    const ao = t.mix(t.float(1).sub(VD.y.mul(L.ao)), t.float(1), v.mul(v));
+    m.colorNode = t.mix(col.mul(ao), F.turf, fade);
+    m.transNode = tipColS.mul(t.vec3(1.15, 1.05, 0.7)).mul(v).mul(L.trans[0]).mul(t.float(1).sub(fade)); // the sun through the blade, most at its thin tip
+    // a gust bends the blades: they turn their lighter, yellower side (light waves running downwind) and shine a
+    // little sky (the custom material gets no environment light), following the tuft's gust band, not each blade
+    const bent = gustV.mul(t.smoothstep(0.25, 0.9, v)).mul(t.float(1).sub(fade.mul(0.6)));
+    m.colorNode = t.mix(m.colorNode, m.colorNode.mul(t.vec3(1.32, 1.24, 0.92)).add(F.turf.mul(0.12)), bent.mul(MEADOW_WIND.lift));
+    m.emissiveNode = F.turf.mul(t.vec3(1.3, 1.35, 1.2)).mul(bent.mul(MEADOW_WIND.glint));
+    m.roughnessNode = t.mix(t.float(L.rough[0]), t.float(L.rough[1]), t.smoothstep(0.3, 1, v)); m.metalnessNode = t.float(0); m.side = three.DoubleSide;
+    return m;
+  };
+  // flowers: ONE population over their own wide window, drawn by two meshes holding the same flowers (heads, stems).
+  // Which species and how they are drawn come from the profile (MEADOW_PROFILE, MEADOW_SPECIES, MEADOW_DRAW)
+  const flowerMat = (n) => (three) => {
+    const K = meadowKinds();
+    if (K.problems.length) throw new Error('meadow profile: ' + K.problems.join('; '));
+    const F = setup(three, 301.9 + n * 77.1, FLORA_FLOWERS, true), { t, PT, UC, vary } = F, m = meadowTranslucent(three);
+    const ux = t.uv().x, id = t.floor(ux), cu = ux.sub(id).sub(0.25).mul(2), head = t.step(1.5, t.uv().y), v = t.min(t.uv().y, 1), cv = t.uv().y.sub(2);
+    const grp = t.floor(id.div(FLORA_GROUP)), S = F.spot(grp), r1 = PT.h1(grp.add(12.9)), b1 = PT.h1(id.add(5.3)), b2 = PT.h1(id.add(9.1));
+    const dCam = t.length(S.root.sub(F.camW));
+    // drifts of one species: the drift whose broad noise (plus its bias) is highest there; then the ear, then the tall
+    // ones (kind numbers: meadowKinds)
+    const zn = (k) => PT.vnoise(S.root.div(640).add(k * 37.7 + 11.0)), ZB = K.drifts.map((d) => d.bias);
+    let zm = zn(0).add(ZB[0]), kindF = t.float(0);
+    for (let k = 1; k < ZB.length; k++) { const z = zn(k).add(ZB[k]), w = t.step(zm, z); kindF = t.mix(kindF, t.float(k), w); zm = t.max(zm, z); }
+    // which flowers stand depends on the world only (patch noise, the ground), never on the viewer: nothing pops
+    const patch = PT.vnoise(S.root.div(FLORA_PATCH.scale).add(71.0)), FP = FLORA_PATCH;
+    const nf = id.sub(grp.mul(FLORA_GROUP));
+    const a = b2.mul(6.2832), root = S.root.add(t.vec2(t.cos(a), t.sin(a)).mul(t.sqrt(b1).mul(46)));
+    const G = F.ground(root);
+    // a species whose drifts open only a share of their flowers (`open`: poppies are few)
+    let opened = t.float(1);
+    for (const d of K.drifts) { const o = K.kinds[d.k].sp.open; if (o !== undefined && o < 1) opened = opened.mul(t.mix(t.float(1), t.step(meadowHash(id.add(17.9)), o), t.float(1).sub(t.min(t.abs(kindF.sub(d.k)), 1)))); }
+    const flowerOn = t.step(r1, t.smoothstep(FP.at[0], FP.at[1], patch).mul(FLORA_BLOOM).add(FP.scatter)).mul(t.step(nf, PT.h1(grp.add(63.3)).mul(4.5).add(1.5)))
+      .mul(opened);
+    // an ear: a slot with no flower, in the grass's tall zone (the same noise the grass reads, so ears stand in tall grass)
+    const TZ = meadowTall(t, PT, root), TL = FLORA_TALL;
+    const fieldEar = K.field >= 0 ? t.step(0.5, G.field).mul(t.step(meadowHash(id.add(57.1 + n)), MEADOW_FIELDS.ears)) : t.float(0);
+    const ear = t.float(1).sub(flowerOn).mul(t.step(meadowHash(id.add(31.3 + n)), t.smoothstep(FLORA_EARS.zone[0], FLORA_EARS.zone[1], TZ.zone).mul(K.ear >= 0 ? FLORA_EARS.share : 0)));
+    // a tall silhouette: a free slot (no flower, no ear) in a cluster; the second tall species on the crests and in its own patches
+    const tallOn = t.float(1).sub(flowerOn).sub(ear).mul(t.step(meadowHash(id.add(43.7 + n)), t.smoothstep(TL.at[0], TL.at[1], PT.vnoise(root.div(TL.patch).add(91.0))).mul(K.tall.length ? TL.share : 0)));
+    const kindT = t.float(K.tall.length ? K.tall[0] : 0).add(t.step(0.5, PT.vnoise(root.div(TL.patch * 0.7).add(23.0)).add(TZ.terrain.ridge.mul(TL.crest)).sub(0.15)).mul(K.tall.length > 1 ? 1 : 0));
+    const kind = t.mix(t.mix(t.mix(kindF, t.float(K.ear), ear), kindT, tallOn), t.float(K.field), fieldEar), is = (k) => t.float(1).sub(t.min(t.abs(kind.sub(k)), 1));
+    const anyOf = (ks) => ks.reduce((acc, k) => acc.add(is(k)), t.float(0));
+    const tallK = anyOf(K.tall), upright = anyOf(K.kinds.map((x, k) => (x.arch.upright ? k : -1)).filter((k) => k >= 0)); // what stands like an ear
+    const on = t.max(t.max(flowerOn, ear), tallOn).mul(t.float(1).sub(t.step(0.5, G.field))).add(fieldEar).mul(t.step(0.55, G.dens.mul(G.lane.trample))).mul(t.step(0.01, S.edge));
+    const byKind = (f) => K.kinds.reduce((acc, x, k) => acc.add(is(k).mul(f(x.sp))), t.float(0));
+    const len = byKind((s) => s.len).mul(b1.mul(0.45).add(0.78)).mul(S.edge).mul(on);
+    const grow = t.float(1).add(t.smoothstep(600, 1300, dCam).mul(0.5)).add(t.smoothstep(FLORA_FLOWERS.headsAt[0], FLORA_FLOWERS.headsAt[1], dCam).mul(FLORA_FLOWERS.heads - 1.5));
+    const size = byKind((s) => s.w).mul(b2.mul(0.3).add(0.85)).mul(S.edge).mul(on).mul(t.mix(grow, grow.sub(1).mul(0.4).add(1), upright));
+    const sizeH = size.mul(byKind((s) => (s.h ? s.h / s.w : 1))); // an ear, a mullein: tall spindles
+    const stemW = byKind((s) => s.stem)
+      .mul(t.float(1).sub(t.smoothstep(t.mix(t.float(FLORA_STEM[0]), t.float(TL.stem[0]), tallK), t.mix(t.float(FLORA_STEM[1]), t.float(TL.stem[1]), tallK), dCam)));
+    const out = t.vec2(t.cos(a), t.sin(a)), gust = F.wind(root, b2), away = root.sub(F.foot), far = t.length(away).add(0.001), push = away.div(far).mul(t.float(1).sub(t.smoothstep(28, 95, far)));
+    const bendH = out.mul(t.mix(t.float(0.16), t.float(0.05), tallK)).add(F.wd.mul(gust).mul(t.mix(t.float(0.2), t.float(0.12), tallK))).add(push.mul(0.8));
+    const up = t.vec3(0, 0.6, 0).mul(len), tip = t.vec3(bendH.x, t.float(1).sub(t.length(push).mul(0.4)), bendH.y).mul(len);
+    const C = F.curve(up, tip, len, v), sv = t.vec3(out.y.negate(), 0, out.x), base3 = t.vec3(root.x, G.y.sub(FLORA_SINK), root.y);
+    // the head: a quad at the stem's tip, turned up and a little toward the viewer, nodding with the stem
+    const E = F.curve(up, tip, len, t.float(1)), top = base3.add(E.p), toCam = t.normalize(t.vec3(F.camW.x.sub(root.x), 0, F.camW.y.sub(root.y)));
+    const hn0 = t.normalize(t.vec3(0, 1, 0).add(toCam.mul(0.55)).add(t.normalize(E.tan).mul(0.35))), hr0 = t.normalize(t.cross(t.vec3(0, 1, 0), toCam)), hu0 = t.cross(hn0, hr0);
+    // an upright head stands along its stem, turned to the viewer, and starts where the stem ends
+    const eu = t.normalize(E.tan), er = t.normalize(t.cross(eu, toCam)), en = t.cross(er, eu);
+    const hn = t.normalize(t.mix(hn0, en, upright)), hr = t.normalize(t.mix(hr0, er, upright)), hu = t.normalize(t.mix(hu0, eu, upright));
+    const stemSide = t.normalize(t.mix(sv, hr0, tallK)); // a tall plant's stem strip faces the viewer: its leaves are drawn on it
+    const place = (k) => t.mix(base3.add(C.p).add(stemSide.mul(cu.sub(0.5)).mul(stemW).mul(k)), top.add(hr.mul(cu.sub(0.5)).mul(size).mul(k)).add(hu.mul(cv.sub(t.mix(t.float(0.5), t.float(0.04), upright))).mul(sizeH).mul(k)).add(hn.mul(t.float(1.2).mul(t.float(1).sub(upright)))), head);
+    m.positionNode = tslPlaced(t, place(t.float(1)));
+    m.castShadowPositionNode = meadowLocal(t, place(S.shade));
+    m.normalNode = t.normalize(t.cameraViewMatrix.mul(t.vec4(t.normalize(t.vec3(0, 1, 0).add(toCam.mul(0.3))), 0)).xyz);
+    // the plant itself, drawn on its quads by its archetype (MEADOW_DRAW): only the profile's species are built
+    const KS = vary(t.vec2(kind, b2)), kd = KS.x, seed = KS.y, fade = vary(F.melt(dCam, 0.4)), isK = (k) => t.float(1).sub(t.min(t.abs(kd.sub(k)), 1));
+    const c = t.vec2(cu.sub(0.5), cv.sub(0.5)).mul(2), r = t.max(t.length(c), 1e-4), cs = c.div(r);
+    // petals round a centre: cos of N x the angle (no atan)
+    const cosN = (N) => { let re = cs.x, im = cs.y; for (let k = 1; k < N; k++) { const nr = re.mul(cs.x).sub(im.mul(cs.y)); im = re.mul(cs.y).add(im.mul(cs.x)); re = nr; } return re; };
+    const petals = (N, rIn, rOut, pw) => t.float(1).sub(t.smoothstep(-0.05, 0.03, r.sub(t.mix(t.float(rIn), t.float(rOut), t.pow(cosN(N).mul(0.5).add(0.5), pw)))));
+    // a tall plant's stem strip (x across -1..1, v up): leaves, each from the stalk out to `reach`, its midline rising
+    // `rise` per unit across and arching down at the tip, about `th` thick (in v), pointed; `lobes`: spiny teeth
+    const sx = cu.sub(0.5).mul(2), ax = t.abs(sx);
+    const leaf = (side, y0, reach, rise, th, lobes) => {
+      const u = t.clamp(ax.div(reach), 0, 1), mid = ax.mul(rise).add(y0).sub(u.mul(u).mul(rise * reach * 0.6));
+      let half = t.sqrt(u).mul(t.float(1).sub(u)).mul(th * 2.6);
+      let spine = t.float(0);
+      if (lobes) { const sw = t.abs(t.sin(ax.mul(lobes).add(seed.mul(3)))); spine = t.pow(sw, 16); half = half.mul(sw.mul(sw).mul(0.6).add(0.4).add(spine.mul(0.6))); }
+      const across = v.sub(mid).div(t.max(half, 1e-4));
+      return { m: t.step(0, sx.mul(side)).mul(t.step(ax, reach)).mul(t.float(1).sub(t.smoothstep(0.75, 1, t.abs(across)))), u, across, spine };
+    };
+    // the leaf in front (the strongest mask) gives its coordinates, for the veins
+    const leaves = (list, lobes) => list.reduce((acc, q) => { const l = leaf(...q, lobes), w = t.step(acc.m.add(1e-3), l.m);
+      return { m: t.max(acc.m, l.m), u: t.mix(acc.u, l.u, w), across: t.mix(acc.across, l.across, w), spine: t.mix(acc.spine, l.spine, w) }; }, { m: t.float(0), u: t.float(0), across: t.float(0), spine: t.float(0) });
+    const X = { t, PT, UC, F, cu, cv, v, c, r, petals, leaves, sx, ax, seed, kd, T: FLORA_LIGHT.trans[0] };
+    const drawn = K.kinds.map((x) => MEADOW_DRAW[x.sp.kind](X, x.sp));
+    const pick = (f) => drawn.map((d, k) => isK(k).mul(f(d))).reduce((p, q) => p.add(q));
+    const tallKd = K.tall.reduce((acc, k) => acc.add(isK(k)), t.float(0));
+    const shape = pick((d) => d.shape), petalCol = pick((d) => d.col);
+    const tallStem = K.tall.length ? K.tall.map((k) => isK(k).mul(drawn[k].stem.mask)).reduce((p, q) => p.add(q)) : t.float(0);
+    const tallLeaf = K.tall.length ? K.tall.map((k) => isK(k).mul(drawn[k].stem.col)).reduce((p, q) => p.add(q)) : t.vec3(0, 0, 0);
+    const stemCol0 = t.mix(t.mix(F.turf.mul(0.6), UC('#5f9436'), t.smoothstep(0, 0.5, v)), F.turf.mul(t.vec3(1.1, 1.08, 0.8)), pick((d) => d.straw));
+    const stemCol = t.mix(stemCol0, tallLeaf, tallKd);
+    m.colorNode = t.mix(t.mix(stemCol, petalCol, head), F.turf, fade.mul(t.float(1).sub(head.mul(0.6))));
+    m.emissiveNode = petalCol.mul(head).mul(pick((d) => d.glow)); // (an ear has no glow of its own: only the sun through it)
+    m.transNode = petalCol.mul(head).mul(pick((d) => d.trans)).add(tallLeaf.mul(t.float(1).sub(head)).mul(FLORA_LIGHT.trans[0] * 0.3));
+    const cut = t.mix(t.mix(t.float(1), tallStem, tallKd), shape, head);
+    m.opacityNode = cut; m.alphaTest = 0.5;
+    m.maskShadowNode = cut.greaterThan(0.5); // (the shadow pass does not read opacityNode: without this a head casts its whole quad)
+    m.roughnessNode = t.float(0.55); m.metalnessNode = t.float(0); m.side = three.DoubleSide;
+    return m;
+  };
+  return { grassMat, flowerMat };
+}
+
+// ---------------- Archetypes: how each kind of plant is drawn on the flower meshes' quads ----------------
+// MEADOW_DRAW[archetype](X, species) -> { shape: the head's cut (0..1), col: its colour, glow: its emissive share,
+// trans: the sun through it, straw: how far its stem turns straw-coloured toward the top, stem: { mask, col } (a tall
+// plant's leafy strip) }. X is the fragment's context (flowerMat): cu, cv the quad's uv (head: cv), c, r the centred
+// coordinates, petals(N, rIn, rOut, sharpness), leaves(list, lobes), sx, ax across the stem strip, seed (per plant),
+// kd (the kind), T (FLORA_LIGHT.trans). Only the profile's species are built
+const MEADOW_DRAW = {
+  // round flowers: petals round a centre (daisy, buttercup, violet, cornflower, poppy)
+  petals: (X, s) => {
+    const { t, UC, r } = X, ramp = (a, b) => (a < b ? t.smoothstep(a, b, r) : t.smoothstep(b, a, r).oneMinus());
+    const [base, edge, from, to] = s.col, body = edge ? t.mix(UC(base), UC(edge), ramp(from, to)) : UC(base);
+    const [ec, e0, e1, ec2, f0, f1] = s.eye, eye = ec2 ? t.mix(UC(ec), UC(ec2), t.float(1).sub(t.smoothstep(f0, f1, r))) : UC(ec);
+    return { shape: X.petals(...s.petals), col: t.mix(body, eye, t.float(1).sub(t.smoothstep(e0, e1, r))), glow: 0.08, trans: X.T * 0.6, straw: 0 };
+  },
+  // an umbel: a lace of florets in lobes (the little umbels), scattered by noise (wild carrot, yarrow)
+  umbel: (X, s) => {
+    const { t, PT, UC, c, r } = X, lace = PT.vnoise(c.mul(15).add(X.kd.mul(13.1)));
+    const shape = X.petals(...s.lobes).mul(t.smoothstep(0.28, 0.36, lace.add(t.float(0.12).sub(r.mul(0.12)))));
+    return { shape, col: t.mix(t.mix(UC(s.col[0]), UC(s.col[1]), lace), UC(s.col[2]), t.float(1).sub(t.smoothstep(0.08, 0.2, r))), glow: 0.08, trans: X.T * 0.6, straw: 0 };
+  },
+  // a grass ear, in its own units: X across (0 on the rachis), Y up from the stem's top. Spikelets in rows, alternately
+  // left and right, overlapping, lighter at their middle; a thin rachis; from each spikelet an awn, up and outward
+  ear: (X, EA) => {
+    const { t, UC, F } = X, ev = t.clamp(X.cv, 0, 1), EX = X.cu.sub(0.5).mul(EA.w), Y = ev.mul(EA.h), RH = EA.body / EA.rows, row0 = t.floor(Y.div(RH));
+    const earTaper = (y) => t.pow(t.sin(t.clamp(y.div(EA.body), 0.02, 0.98).mul(3.1416)), 0.5).mul(0.55).add(0.45);
+    const spikelet = (rw) => { const sd = t.mod(rw, 2).mul(2).sub(1), cy = rw.add(0.5).mul(RH), tp = earTaper(cy), inBody = t.step(0, rw).mul(t.step(rw, EA.rows - 1));
+      return { sd, cy, tp, inBody, cx: sd.mul(0.36).mul(tp) }; };
+    // a spikelet: a pointed oval leaning out from the rachis, overlapping the next row; dark at its outline
+    const lean = 0.45, ca = Math.cos(lean), sa = Math.sin(lean);
+    let spike = t.float(0), spikeIn = t.float(0), awn = t.float(0);
+    for (let k = -1; k <= 1; k++) {
+      const q = spikelet(row0.add(k)), u = EX.sub(q.cx), w = Y.sub(q.cy);
+      const along = u.mul(q.sd.mul(sa)).add(w.mul(ca)).div(RH * 1.05), across = u.mul(ca).sub(w.mul(q.sd.mul(sa)));
+      const rx = q.tp.mul(0.5).mul(t.float(1).sub(t.smoothstep(-0.3, 1, along).mul(0.55))), dx = across.div(rx), e = dx.mul(dx).add(along.mul(along));
+      const inside = t.float(1).sub(t.smoothstep(0.82, 1, e)).mul(q.inBody);
+      spike = t.max(spike, inside); spikeIn = t.max(spikeIn, inside.mul(t.float(1).sub(t.smoothstep(0.55, 0.95, e)).mul(0.6).add(t.float(1).sub(e).mul(0.4))));
+    }
+    for (let k = 0; k <= 3; k++) {
+      const q = spikelet(row0.sub(k)), dir = q.sd.mul(EA.spread), px = EX.sub(q.cx), py = Y.sub(q.cy.add(RH * 0.6));
+      const along = t.clamp(px.mul(dir).add(py).div(dir.mul(dir).add(1)), 0, EA.awn);
+      awn = t.max(awn, t.float(1).sub(t.smoothstep(0.07, 0.16, t.length(t.vec2(px.sub(dir.mul(along)), py.sub(along))))).mul(q.inBody));
+    }
+    const rachis = t.float(1).sub(t.smoothstep(0.12, 0.2, t.abs(EX))).mul(t.step(Y, EA.body));
+    // it ripens with the season: green in spring, its ripe colour in late summer, lighter toward its tip
+    const earBase = t.mix(F.turf.mul(t.vec3(1.15, 1.32, 0.86)), UC(EA.col[0]), t.clamp(F.season.mul(0.9).add(0.2), 0, 1));
+    const col = t.mix(earBase.mul(spikeIn.mul(0.55).add(0.6)), earBase.mul(1.18), awn.mul(t.float(1).sub(spike)));
+    return { shape: t.max(t.max(spike, awn), rachis), col, glow: 0, trans: X.T * 0.95, straw: t.smoothstep(0.3, 1, X.v) };
+  },
+  // leaves lit from above (across > 0), a pale midrib, lateral veins running out and forward (`veins` per leaf), a
+  // darker base; on: the leaf, not the stalk
+  _leafLook: (X, L, on, veinsN) => {
+    const { t } = X, aA = t.abs(L.across);
+    const midrib = t.float(1).sub(t.smoothstep(0.05, 0.15, aA)), veins = t.smoothstep(0.86, 0.98, t.cos(L.u.mul(veinsN).sub(aA.mul(0.8)).mul(6.2832)))
+      .mul(t.float(1).sub(t.smoothstep(0.7, 0.95, aA))).mul(t.smoothstep(0.05, 0.2, L.u));
+    return { aA, midrib, veins, base: t.mix(t.float(1), t.smoothstep(0, 0.2, L.u).mul(0.15).add(0.85), on) };
+  },
+  // a thistle: a stalk with spiny leaves (dark and glossy, a pale midrib, pale spine tips); its head, in its own units
+  // (HX across, HY up from the stem's top): a bulb of pointed bracts under a brush of fine strands
+  thistle: (X, s) => {
+    const { t, UC, sx, ax, seed } = X, C = s.col;
+    const stalk = t.float(1).sub(t.smoothstep(0.035, 0.055, ax));
+    const L = X.leaves([[1, 0.1, 0.98, 0.16, 0.04], [-1, 0.24, 0.9, 0.16, 0.036], [1, 0.38, 0.78, 0.16, 0.032], [-1, 0.52, 0.62, 0.16, 0.028], [1, 0.66, 0.45, 0.16, 0.022]], 17);
+    const on = t.step(stalk.add(0.01), L.m), lk = MEADOW_DRAW._leafLook(X, L, on, 7);
+    const leafCol = t.mix(t.mix(t.mix(UC(C.leaf[0]), UC(C.leaf[1]), L.across.mul(0.35).add(0.55)), UC(C.leaf[2]), t.min(lk.midrib.mul(0.75).add(lk.veins.mul(0.35)), 1)), UC(C.leaf[3]), L.spine.mul(t.smoothstep(0.7, 1, lk.aA)));
+    const stemCol = t.mix(t.mix(UC(C.stalk[0]), UC(C.stalk[1]), t.float(1).sub(t.smoothstep(0, 0.02, sx))), leafCol, on).mul(lk.base);
+    const HX = X.cu.sub(0.5).mul(s.w), HY = X.cv.mul(s.h);
+    const bulbE = HX.div(4.6).mul(HX.div(4.6)).add(HY.sub(6.5).div(5.6).mul(HY.sub(6.5).div(5.6)));
+    const bulb = t.float(1).sub(t.smoothstep(0.85, 1, bulbE.div(t.pow(t.abs(t.sin(HX.mul(2.9).add(HY.mul(2.1)))), 8).mul(0.35).add(1)))); // spines on its outline
+    const brY = HY.div(1.5), brX = HX.div(1.8).add(t.mod(t.floor(brY), 2).mul(0.5)), bract = t.fract(brY).oneMinus().mul(0.5).sub(t.abs(t.fract(brX).sub(0.5)));
+    const strand = t.abs(t.sin(HX.div(HY.sub(8.6).add(0.7)).mul(22).add(seed.mul(5)))), brushR = t.length(t.vec2(HX, HY.sub(9.5)));
+    const brush = t.step(9.5, HY).mul(t.step(t.abs(HX), HY.sub(9.5).mul(0.75).add(2.4))).mul(t.float(1).sub(t.smoothstep(0.9, 1, brushR.div(strand.mul(1.6).add(6.8)))));
+    const bulbCol = t.mix(t.mix(UC(C.bulb[0]), UC(C.bulb[1]), t.smoothstep(0, 0.22, bract)), UC(C.bulb[2]), t.smoothstep(0.3, 0.45, bract).mul(0.5));
+    const brushCol = t.mix(UC(C.brush[0]), UC(C.brush[1]), strand).mul(t.smoothstep(9.5, 13, HY).mul(0.25).add(0.8));
+    return { shape: t.max(bulb, brush), col: t.mix(bulbCol, brushCol, t.step(10.2, HY).mul(brush)), glow: 0.08,
+      trans: t.float(1).sub(t.float(1).sub(brush).mul(0.6)).mul(X.T * 0.6), straw: 0, stem: { mask: t.max(stalk, L.m), col: stemCol } };
+  },
+  // a cushion (thyme): a low lumpy dome of foliage, darker at its foot, dotted with tiny flowers (a jittered grid in
+  // its own units, more of them open toward the top); it stands up to the viewer like an ear, on a stub of stem
+  cushion: (X, s) => {
+    const { t, PT, UC, seed } = X, CX = X.cu.sub(0.5).mul(2), CY = t.clamp(X.cv, 0, 1);
+    const lump = t.sin(CX.mul(9).add(seed.mul(7))).mul(0.06).add(t.sin(CX.mul(23).add(seed.mul(3))).mul(0.03));
+    const shape = t.float(1).sub(t.smoothstep(0.85, 1, CX.mul(CX).add(CY.mul(CY)).div(lump.add(1))));
+    const UX = X.cu.mul(s.w), UY = CY.mul(s.h), gq = t.vec2(UX, UY).div(s.dot), gi = t.floor(gq), gk = gi.x.mul(7.31).add(gi.y.mul(1.97)).add(seed.mul(31));
+    const gj = t.vec2(meadowHash(gk), meadowHash(gk.add(0.61))).sub(0.5).mul(0.5), gd = t.length(t.fract(gq).sub(0.5).sub(gj));
+    const flower = t.float(1).sub(t.smoothstep(0.22, 0.3, gd)).mul(t.step(meadowHash(gk.add(0.37)), CY.mul(0.6).add(0.5).mul(s.bloom)));
+    const leaf = t.mix(UC(s.col[2]), UC(s.col[3]), PT.vnoise(t.vec2(UX, UY).mul(0.7).add(seed.mul(9)))).mul(CY.mul(0.45).add(0.65));
+    return { shape, col: t.mix(leaf, t.mix(UC(s.col[0]), UC(s.col[1]), meadowHash(gk.add(0.9))), flower), glow: 0.04, trans: X.T * 0.3, straw: 0 };
+  },
+  // a mullein: a rosette of broad woolly leaves at its foot, then narrow ones hugging the stalk; its spike, in its own
+  // units (MX across, MY up): a woolly column tapering up, crowded with five-lobed flowers and buds (staggered rows);
+  // only its flowers take the sun through them
+  mullein: (X, s) => {
+    const { t, PT, UC, v, ax, seed } = X, C = s.col;
+    const stalk = t.float(1).sub(t.smoothstep(t.mix(t.float(0.045), t.float(0.025), v), t.mix(t.float(0.065), t.float(0.04), v), ax));
+    const L = X.leaves([[1, 0.05, 0.95, 0.12, 0.09], [-1, 0.08, 0.9, 0.14, 0.085], [1, 0.16, 0.7, 0.16, 0.07], [-1, 0.22, 0.55, 0.2, 0.05], [1, 0.34, 0.24, 0.9, 0.034], [-1, 0.47, 0.2, 1, 0.03], [1, 0.6, 0.15, 1.1, 0.024]], 0);
+    const on = t.step(stalk.add(0.01), L.m), lk = MEADOW_DRAW._leafLook(X, L, on, 5);
+    const leafCol = t.mix(t.mix(t.mix(UC(C.leaf[0]), UC(C.leaf[1]), L.across.mul(0.3).add(0.6)), UC(C.leaf[2]), t.min(lk.midrib.mul(0.5).add(lk.veins.mul(0.25)), 1)), UC(C.leaf[3]), t.smoothstep(0.65, 1, lk.aA).mul(0.35))
+      .mul(PT.vnoise(t.vec2(L.u.mul(40), L.across.mul(8)).add(seed.mul(5))).mul(0.12).add(0.94));
+    const stemCol = t.mix(t.mix(UC(C.stalk[0]), UC(C.stalk[1]), t.smoothstep(0, 0.05, ax)), leafCol, on).mul(lk.base);
+    const MX = X.cu.sub(0.5).mul(s.w), MY = X.cv.mul(s.h), hw = t.float(1).sub(t.pow(t.clamp(MY.div(s.h), 0, 1), 1.6).mul(0.75)).mul(3).add(t.abs(t.sin(MY.mul(1.9).add(seed.mul(5)))).mul(0.5));
+    const column = t.step(t.abs(MX), hw).mul(t.float(1).sub(t.smoothstep(s.h - 1.5, s.h, MY)));
+    const gq = t.vec2(MX.div(2.2).add(0.5).add(t.mod(t.floor(MY.div(2)), 2).mul(0.5)), MY.div(2)), gi = t.floor(gq), gk = gi.x.mul(7.31).add(gi.y.mul(1.97)).add(seed.mul(57.0));
+    const gj = t.vec2(meadowHash(gk), meadowHash(gk.add(0.61))).sub(0.5).mul(0.24), gd = t.length(t.fract(gq).sub(0.5).sub(gj));
+    const bloomY = t.smoothstep(3, 12, MY).mul(t.float(1).sub(t.smoothstep(s.h - 8, s.h, MY)));
+    const gv = t.fract(gq).sub(0.5).sub(gj), gc = gv.x.div(t.max(gd, 1e-4)), c5 = gc.mul(gc.mul(gc).mul(gc.mul(gc).mul(16).sub(20)).add(5)); // cos(5 x angle)
+    const open = t.step(meadowHash(gk.add(0.37)), bloomY.mul(0.9));
+    const flower = t.float(1).sub(t.smoothstep(0.3, 0.36, gd.div(c5.mul(0.18).add(0.86)))).mul(open).mul(t.step(t.abs(MX), hw.add(0.8)));
+    const bud = t.float(1).sub(t.smoothstep(0.22, 0.3, gd)).mul(t.float(1).sub(open)).mul(t.step(t.abs(MX), hw.add(0.5))).mul(t.step(MY, s.h - 0.5));
+    const budCol = t.mix(UC(C.bud[0]), UC(C.bud[1]), t.float(1).sub(t.smoothstep(0.04, 0.26, gd)));
+    const col = t.mix(t.mix(t.mix(UC(C.spike[0]), UC(C.spike[1]), PT.vnoise(t.vec2(MX, MY).mul(0.35).add(seed.mul(9)))), budCol, bud), t.mix(UC(C.flower[0]), UC(C.flower[1]), t.float(1).sub(t.smoothstep(0.04, 0.1, gd))), flower);
+    return { shape: t.max(t.max(column, flower), bud), col, glow: 0.08, trans: t.float(1).sub(t.float(1).sub(flower).mul(0.85)).mul(X.T * 0.6), straw: 0,
+      stem: { mask: t.max(stalk, L.m), col: stemCol } };
+  },
+};
+
+// ---------------- Motes: sprites on quads, turned to the camera in the vertex stage, drawn in the fragment stage ----------------
+// uv.x = corner (0 / 1) + 2 x the mote's number, uv.y = 0 / 1. Additive (no sorting, never darkens), no fog (fog would
+// tint the black of an additive quad: a pale square), no shadow.
+const motesMat = (three) => {
+  const t = three.tsl, PT = meadowNoise(t), U = meadowUniforms(three), K = MEADOW_MOTES, T = U.now;
+  const m = new three.MeshBasicNodeMaterial();
+  const ux = t.uv().x, id = t.floor(ux.mul(0.5)), cu = ux.sub(id.mul(2)), cv = t.uv().y, h = (k) => PT.h1(id.mul(1.618).add(k));
+  // its spot: a home in the tile drifting downwind, taken in the copy of the tile nearest the near ring's centre
+  // (the drift covers a whole number of tiles per wind period, and every rate is a whole number of cycles: loop-safe)
+  const P = MEADOW_WIND.period, cyc = (hv, lo, hi) => t.floor(hv.mul((hi - lo) * P / (2 * Math.PI)).add(lo * P / (2 * Math.PI))).mul(2 * Math.PI / P);
+  const wd = t.normalize(t.vec2(MEADOW_WIND.dir[0], MEADOW_WIND.dir[1])), tiles = t.floor(h(3).mul(0.6).add(0.7).mul(K.drift * P / K.tile));
+  const p0 = t.vec2(h(1), h(2)).mul(K.tile).add(wd.mul(T.mul(tiles.mul(K.tile / P))));
+  const rel = t.fract(p0.sub(U.focus).div(K.tile).add(0.5)).sub(0.5).mul(K.tile), root = U.focus.add(rel);
+  const y = meadowHill(root.x, root.y).add(t.mix(t.float(K.low), t.float(K.high), t.pow(h(4), 1.6))).add(t.sin(T.mul(cyc(h(5), 0.4, 0.9)).add(h(6).mul(6.28))).mul(9));
+  const gustM = meadowWind(t, PT, T, root, h(12)).sub(MEADOW_WIND.lean); // the meadow's own wind pushes the motes too
+  const sway = t.vec2(t.sin(T.mul(meadowRate(0.7)).add(h(7).mul(6.28))), t.cos(T.mul(meadowRate(0.55)).add(h(8).mul(6.28)))).mul(10).add(wd.mul(gustM.mul(22)));
+  const w = t.vec3(root.x.add(sway.x), y, root.y.add(sway.y)), wc = meadowLocal(t, w); // (wc: in the scene, where the camera is)
+  const toCam = t.normalize(t.cameraPosition.sub(wc)), dCam = t.length(t.cameraPosition.sub(wc));
+  const right = t.normalize(t.cross(t.vec3(0, 1, 0), toCam)), up = t.cross(toCam, right);
+  const x2 = rel.x.mul(rel.x), z2 = rel.y.mul(rel.y), rim = t.float(1).sub(t.smoothstep(0.75, 0.98, t.pow(x2.mul(x2).add(z2.mul(z2)), 0.25).div(K.tile / 2)));
+  const fade = t.smoothstep(K.near[0], K.near[1], dCam).mul(t.float(1).sub(t.smoothstep(K.far[0], K.far[1], dCam))).mul(rim);
+  const size = t.mix(t.float(K.size[0]), t.float(K.size[1]), h(9)).mul(t.step(0.01, fade));
+  m.positionNode = tslPlaced(t, w.add(right.mul(cu.sub(0.5).mul(size))).add(up.mul(cv.sub(0.5).mul(size))));
+  m.castShadowPositionNode = t.vec3(0, 0, 0);
+  // the dot: soft, brighter against the sun, twinkling a little as it turns
+  const sunV = t.max(t.dot(toCam.negate(), U.sun), 0);
+  const lit = t.pow(sunV, 4).mul(K.sunK).add(K.baseK).mul(t.sin(T.mul(cyc(h(10), 1, 3)).add(h(11).mul(6.28))).mul(0.35).add(0.65));
+  const r = t.length(t.vec2(cu, cv).sub(0.5)).mul(2), dot = t.pow(t.float(1).sub(t.smoothstep(0, 1, r)), 2).mul(0.7).add(t.float(1).sub(t.smoothstep(0, 0.35, r)).mul(0.6)); // a soft halo, a bright core
+  m.colorNode = t.vec3(K.col[0], K.col[1], K.col[2]).mul(dot.mul(lit).mul(t.varying ? t.varying(fade) : fade));
+  m.blending = three.AdditiveBlending; m.transparent = true; m.depthWrite = false; m.fog = false; m.side = three.DoubleSide;
+  return m;
+};
+
+// ---------------- The camera: orbit (default) or a walk along the path (T) ----------------
+// Euler XYZ (degrees) of a camera at `eye` looking at `target` (three's camera looks down its -Z)
+function meadowLookEuler(eye, target) {
+  let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2]; const zl = Math.hypot(zx, zy, zz) || 1; zx /= zl; zy /= zl; zz /= zl;
+  let xx = zz, xz = -zx; const xl = Math.hypot(xx, xz) || 1; xx /= xl; xz /= xl; // up x z
+  const yx = zy * xz, yy = zz * xx - zx * xz, yz = -zy * xx; // z x x
+  const ry = Math.asin(meadowClamp(zx, -1, 1));
+  let rx, rz;
+  if (Math.abs(zx) < 0.9999999) { rx = Math.atan2(-zy, zz); rz = Math.atan2(-yx, xx); } else { rx = Math.atan2(yz, yy); rz = 0; }
+  const D = 180 / Math.PI;
+  return { x: rx * D, y: ry * D, z: rz * D };
+}
+function meadowWalkAt(sec) {
+  const W = MEADOW_WALK, th = (sec * W.speed) / (MEADOW_PATH.r + 100);
+  const [x, z] = meadowPathAt(th), [x2, z2] = meadowPathAt(th + 0.05);
+  let hx = x2 - x, hz = z2 - z; const hl = Math.hypot(hx, hz) || 1; hx /= hl; hz /= hl;
+  const sw = (W.sway * Math.PI / 180) * Math.sin((2 * Math.PI * sec) / W.swayT), lx = hx * Math.cos(sw) - hz * Math.sin(sw), lz = hx * Math.sin(sw) + hz * Math.cos(sw);
+  const eye = [x, meadowHillY(x, z) + W.eye, z], tx = x + lx * W.lookAt, tz = z + lz * W.lookAt;
+  return { eye, target: [tx, meadowHillY(tx, tz) + W.eye * W.lookY, tz] };
+}
+// Moving keys, the same on AZERTY and QWERTY: the physical WASD positions (e.code, layout-independent: ZQSD on an
+// AZERTY keyboard), the letters Z Q S D wherever they are (e.key), and the arrows
+const MEADOW_KEYS = Object.freeze({ forward: Object.freeze(['KeyW', 'z', 'ArrowUp']), back: Object.freeze(['KeyS', 's', 'ArrowDown']),
+  left: Object.freeze(['KeyA', 'q', 'ArrowLeft']), right: Object.freeze(['KeyD', 'd', 'ArrowRight']) });
+const meadowKeyDown = (move) => MEADOW_KEYS[move].some((k) => MEADOW_NAV.keys.has(k));
+// the orbit: a target on the ground, the eye at (yaw, pitch, dist) from it
+const MEADOW_NAV = { mode: 'orbit', want: null, cur: null, keys: new Set(), drag: null, walkSec: 0 };
+function meadowOrbitStart() {
+  const [px, pz] = meadowPathAt(0.35), k = 1.25, tx = px * k, tz = pz * k; // just off the path, in the meadow, looking out
+  // the first heading: the sun's, turned sunTurn degrees to the right (into the sun the grass is washed out by the
+  // light through it). The eye sits opposite its heading: yaw = heading - 180; turning right lowers the heading
+  const S = MEADOW_STATE.sun || [0.9, 0.34, 0.24], yaw = Math.atan2(S[0], S[2]) * 180 / Math.PI - MEADOW_VIEW.sunTurn - 180;
+  MEADOW_NAV.want = { tx, tz, yaw, pitch: MEADOW_VIEW.pitch0, dist: MEADOW_VIEW.dist0 };
+  MEADOW_NAV.cur = Object.assign({}, MEADOW_NAV.want);
+}
+function meadowOrbitEye(c) {
+  const V = MEADOW_VIEW, y = c.yaw * Math.PI / 180, p = c.pitch * Math.PI / 180, ty = meadowHillY(c.tx, c.tz) + V.targetY;
+  const ex = c.tx + c.dist * Math.cos(p) * Math.sin(y), ez = c.tz + c.dist * Math.cos(p) * Math.cos(y);
+  const ey = Math.max(ty + c.dist * Math.sin(p), meadowHillY(ex, ez) + V.floor);
+  return { eye: [ex, ey, ez], target: [c.tx, ty, c.tz] };
+}
+function meadowNavStep(dt) {
+  const N = MEADOW_NAV, V = MEADOW_VIEW, w = N.want;
+  if (N.mode === 'walk') { N.walkSec += dt; return meadowWalkAt(N.walkSec); }
+  // keys move the target along the ground, relative to the view
+  const y = w.yaw * Math.PI / 180, fx = -Math.sin(y), fz = -Math.cos(y), rx = -fz, rz = fx, sp = V.move * meadowClamp(w.dist / 1000, 0.4, 4) * dt;
+  let mf = 0, mr = 0;
+  if (meadowKeyDown('forward')) mf += 1;
+  if (meadowKeyDown('back')) mf -= 1;
+  if (meadowKeyDown('right')) mr += 1;
+  if (meadowKeyDown('left')) mr -= 1;
+  w.tx += (fx * mf + rx * mr) * sp; w.tz += (fz * mf + rz * mr) * sp;
+  if (!MEADOW_WORLD.infinite) { const rr = Math.hypot(w.tx, w.tz); if (rr > V.roam) { w.tx *= V.roam / rr; w.tz *= V.roam / rr; } } // (the ground ends)
+  const k = 1 - Math.exp(-V.ease * dt), c = N.cur;
+  for (const key of ['tx', 'tz', 'yaw', 'pitch', 'dist']) c[key] += (w[key] - c[key]) * k;
+  return meadowOrbitEye(c);
+}
+function meadowNavInput() {
+  const N = MEADOW_NAV, V = MEADOW_VIEW, el = document.getElementById('meadow-input');
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+  el.addEventListener('pointerdown', (e) => { try { el.setPointerCapture(e.pointerId); } catch (err) { /* synthetic pointers */ } N.drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey }; });
+  el.addEventListener('pointerup', () => { N.drag = null; });
+  el.addEventListener('pointercancel', () => { N.drag = null; });
+  el.addEventListener('pointermove', (e) => {
+    if (!N.drag || N.mode !== 'orbit') return;
+    const dx = e.clientX - N.drag.x, dy = e.clientY - N.drag.y, w = N.want; N.drag.x = e.clientX; N.drag.y = e.clientY;
+    if (N.drag.pan) {
+      const y = w.yaw * Math.PI / 180, fx = -Math.sin(y), fz = -Math.cos(y), s = w.dist * 0.0016;
+      w.tx += (fz * dx + fx * dy) * s; w.tz += (-fx * dx + fz * dy) * s;
+    } else { w.yaw -= dx * V.drag; w.pitch = meadowClamp(w.pitch + dy * V.drag * 0.8, V.pitch[0], V.pitch[1]); }
+  });
+  el.addEventListener('wheel', (e) => { e.preventDefault(); const w = N.want; w.dist = meadowClamp(w.dist * Math.exp(e.deltaY * 0.0012), V.dist[0], V.dist[1]); }, { passive: false });
+  window.addEventListener('keydown', (e) => {
+    if (e.target && e.target.tagName === 'INPUT') return; // (arrows on a slider)
+    N.keys.add(e.code); N.keys.add(e.key.toLowerCase());
+    if (e.code === 'KeyT' && !e.repeat) { // walk the path / back to the orbit where the walk looks
+      if (N.mode === 'orbit') N.mode = 'walk';
+      else {
+        const Wk = meadowWalkAt(N.walkSec), dx = Wk.eye[0] - Wk.target[0], dz = Wk.eye[2] - Wk.target[2];
+        N.want = { tx: Wk.target[0], tz: Wk.target[2], yaw: Math.atan2(dx, dz) * 180 / Math.PI, pitch: MEADOW_VIEW.pitch0, dist: Math.hypot(dx, dz) };
+        N.cur = Object.assign({}, N.want); N.mode = 'orbit';
+      }
+    }
+  });
+  window.addEventListener('keyup', (e) => { N.keys.delete(e.code); N.keys.delete(e.key.toLowerCase()); });
+  window.addEventListener('blur', () => N.keys.clear());
+}
+// world xz -> the nearest point whose shift moves the shadow map by whole texels. The light looks at the scene
+// origin along -sun with its up at +y (three's lookAt): its x axis is up x sun, its y axis sun x x. A world shift w
+// moves the shadow map by (w . x, w . y): rounded to the texel T in those axes, then solved back to xz
+function meadowShadowSnap(w) {
+  const d = MEADOW_STATE.sun, T = MEADOW_SHADOW.size / MEADOW_SHADOW.res;
+  if (!d) return w;
+  let xx = d[2], xz = -d[0]; const l = Math.hypot(xx, xz); if (l < 1e-3) return w; xx /= l; xz /= l; // (sun overhead: no snapping)
+  const yx = d[1] * xz, yz = -d[1] * xx, det = xx * yz - xz * yx;
+  const u = Math.round((w[0] * xx + w[1] * xz) / T) * T, v = Math.round((w[0] * yx + w[1] * yz) / T) * T;
+  return [(u * yz - xz * v) / det, (xx * v - u * yx) / det];
+}
+// the floating origin: the world point that sits at the scene origin. It stays put while the orbit target (or the
+// walker) is within MEADOW_WORLD.recenter of it, then jumps onto it, by whole shadow texels. The camera stays near
+// the scene origin, so the sun's shadow square always covers the view.
+function meadowOrigin(view) {
+  if (!MEADOW_WORLD.infinite) return [0, 0];
+  const w = MEADOW_NAV.mode === 'walk' ? [view.eye[0], view.eye[2]] : [view.target[0], view.target[2]], o = MEADOW_STATE.origin;
+  if (Math.hypot(w[0] - o[0], w[1] - o[1]) > MEADOW_WORLD.recenter) MEADOW_STATE.origin = meadowShadowSnap(w);
+  return MEADOW_STATE.origin;
+}
+// the uniforms the plants read: the viewer, its heading, the near ring's centre, where plants are pushed aside, the origin
+function meadowViewUniforms(view, origin) {
+  if (!MEADOW_U.cam) return;
+  const e = view.eye, tg = view.target, walk = MEADOW_NAV.mode === 'walk';
+  let hx = tg[0] - e[0], hz = tg[2] - e[2]; const d = Math.hypot(hx, hz);
+  if (d > 1) { hx /= d; hz /= d; MEADOW_U.head.value.set(hx, hz); } else { hx = MEADOW_U.head.value.x; hz = MEADOW_U.head.value.y; }
+  // the near ring's centre: ahead of the viewer, far enough to cover the orbit target, near enough that its rear edge
+  // stays behind the camera
+  const ahead = walk ? FLORA_AHEAD : meadowClamp(d, FLORA_AHEAD, FLORA_TILE * 0.42);
+  MEADOW_U.cam.value.set(e[0], e[2]);
+  MEADOW_U.focus.value.set(e[0] + hx * ahead, e[2] + hz * ahead);
+  if (walk) MEADOW_U.foot.value.set(e[0], e[2]); else MEADOW_U.foot.value.set(1e6, 1e6);
+  MEADOW_U.originPrev.value.copy(MEADOW_U.origin.value);
+  MEADOW_U.origin.value.set(origin[0], origin[1]);
+}
+
+// ---------------- The sun: the panel moves the light (it aims at the scene origin) ----------------
+// az: degrees from +z toward +x; el: degrees over the horizon. The floating origin is snapped again on the new
+// shadow map's texels, so the next origin jump does not shift the shadows by a fraction of a texel
+function meadowSunSet(az, el) {
+  const a = (az * Math.PI) / 180, e = (meadowClamp(el, MEADOW_SUN.height[0], MEADOW_SUN.height[1]) * Math.PI) / 180;
+  const d = [Math.cos(e) * Math.sin(a), Math.sin(e), Math.cos(e) * Math.cos(a)], r = MEADOW_STATE.sunDist;
+  MEADOW_STATE.sun = d;
+  if (MEADOW_U.sun) MEADOW_U.sun.value.set(d[0], d[1], d[2]);
+  if (MEADOW_WORLD.infinite) MEADOW_STATE.origin = meadowShadowSnap(MEADOW_STATE.origin);
+  return spline.updateObject('Directional Light', { position: { x: d[0] * r, y: d[1] * r, z: d[2] * r } });
+}
+function meadowSunPanel() {
+  const az = document.getElementById('meadow-sun-az'), el = document.getElementById('meadow-sun-el'), s = MEADOW_STATE.sun;
+  az.value = String(Math.round((Math.atan2(s[0], s[2]) * 180) / Math.PI));
+  el.value = String(((Math.asin(meadowClamp(s[1], -1, 1)) * 180) / Math.PI).toFixed(1));
+  const apply = () => meadowSunSet(Number(az.value), Number(el.value)).catch((e) => console.warn('meadow sun failed', e));
+  az.addEventListener('input', apply); el.addEventListener('input', apply);
+  const se = document.getElementById('meadow-season'); se.value = String(FLORA_SEASON.start); // 0 spring, 1 late summer
+  se.addEventListener('input', () => { if (MEADOW_U.season) MEADOW_U.season.value = Number(se.value); });
+  document.getElementById('meadow-sun').style.display = 'block';
+}
+
+// ---------------- Load checks (fail loudly: a banner over the scene) ----------------
+async function meadowChecks(say) {
+  const bad = [];
+  try { // the ground mesh is meadowHill (what the editor shows; in Play the shader evaluates it)
+    const g = await spline.getGeometry('Meadow Ground'), V = g && g.vertices;
+    if (!V) bad.push('Meadow Ground: no geometry');
+    else { let worst = 0; for (let k = 0; k < V.length / 3; k += 97) worst = Math.max(worst, Math.abs(V[3 * k + 1] - meadowHillY(V[3 * k], V[3 * k + 2]))); say('ground vs meadowHill: worst ' + worst.toFixed(3)); if (worst > 0.5) bad.push(`Meadow Ground is not meadowHill (off by ${worst.toFixed(1)})`); }
+  } catch (e) { bad.push('ground check failed: ' + e); }
+  let onPath = 0; for (let n = 0; n < 400; n++) { const [x, z] = meadowPathAt((n / 400) * 2 * Math.PI); onPath = Math.max(onPath, meadowDensity(x, z)); }
+  if (onPath > 0.02) bad.push(`meadow on the path (density ${onPath.toFixed(2)})`);
+  if (!MEADOW_STATE.sun || !isFinite(MEADOW_STATE.sun[0])) bad.push('no sun direction (Directional Light missing?)');
+  for (const p of meadowKinds().problems) bad.push('profile: ' + p);
+  try { // the motes' mesh holds MEADOW_MOTES.n quads (optional: no mesh, no motes)
+    const mo = await spline.findObjectByName('Meadow Motes'), g = mo && (await spline.getGeometry(mo.id, { count: 0 }));
+    if (g && g.vertexCount !== MEADOW_MOTES.n * 4) bad.push(`Meadow Motes has ${g.vertexCount} vertices, MEADOW_MOTES.n needs ${MEADOW_MOTES.n * 4}`);
+  } catch (e) { bad.push('motes check failed: ' + e); }
+  if (bad.length) meadowAlert(['Meadow load check:'].concat(bad));
+  say('checks: ' + (bad.length ? bad.join(' | ') : 'all ok'));
+  return bad;
+}
+
+// ---------------- Boot ----------------
+(async () => {
+  await spline.ready;
+  const say = (s) => console.log('[meadow] ' + s);
+  try {
+    const lt = await spline.findObjectByName('Directional Light'), p = meadowVec(lt && lt.position), l = Math.hypot(p[0], p[1], p[2]) || 1;
+    MEADOW_STATE.sun = [p[0] / l, p[1] / l, p[2] / l]; MEADOW_STATE.sunDist = l; // (the light aims at the scene origin)
+  } catch (e) { MEADOW_STATE.sun = [0.9, 0.34, 0.24]; }
+  // the camera loop first: a slow material compile never freezes the view
+  meadowOrbitStart();
+  MEADOW_STATE.origin = meadowShadowSnap([MEADOW_NAV.want.tx, MEADOW_NAV.want.tz]);
+  let last = performance.now();
+  const tick = (now) => {
+    try {
+      const dt = Math.min(0.1, (now - last) / 1000); last = now;
+      const view = meadowNavStep(dt), o = meadowOrigin(view), e = view.eye, tg = view.target;
+      spline.updateObject('Meadow Camera', { position: { x: e[0] - o[0], y: e[1], z: e[2] - o[1] }, rotation: meadowLookEuler(e, tg) });
+      meadowViewUniforms(view, o);
+      if (MEADOW_U.now) MEADOW_U.now.value = meadowClock(now / 1000); // (wraps every MEADOW_WIND.period: every rate loops)
+    } catch (e) { console.warn('meadow camera failed', e); }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  meadowChecks(say);
+  // a material the GPU refuses (too many varyings, an unsupported node) fails after setMaterial resolved, when the
+  // renderer builds its pipeline: watch the renderer's errors and show a banner
+  const consoleError = console.error.bind(console);
+  console.error = (...a) => {
+    const s = a.map(String).join(' ');
+    if (/pipeline creation failed/i.test(s) && !MEADOW_STATE.gpuRefused) { MEADOW_STATE.gpuRefused = true; meadowAlert(['A meadow material was refused by the GPU, its meshes are not drawn:', s.slice(0, 400)]); }
+    consoleError(...a);
+  };
+  // every material at once (sequential awaits can stall the boot); a mesh is shown only once its material is on
+  const { grassMat, flowerMat } = floraMaterials(), jobs = [];
+  const ground = await spline.findObjectByName('Meadow Ground');
+  if (ground) jobs.push(['ground', spline.setMaterial(ground.id, groundMat)]);
+  const motes = await spline.findObjectByName('Meadow Motes');
+  if (motes) jobs.push(['motes', spline.setMaterial(motes.id, motesMat).then(() => spline.updateObject(motes.id, { visible: true }))]);
+  for (const o of await spline.getAllObjects()) {
+    const m = /^Flora (Far |Horizon )?Grass (\d+)$/.exec(o.name), f = /^Flora Flower (Heads|Stems) (\d+)$/.exec(o.name);
+    if (m) jobs.push([o.name, spline.setMaterial(o.id, grassMat(Number(m[2]), m[1] ? FLORA_RINGS[m[1].trim().toLowerCase()] : null)).then(() => spline.updateObject(o.id, { visible: true }))]);
+    else if (f) jobs.push([o.name, spline.setMaterial(o.id, flowerMat(Number(f[2]))).then(() => spline.updateObject(o.id, { visible: true }))]);
+  }
+  const res = await Promise.allSettled(jobs.map((j) => j[1]));
+  const failed = res.map((r, i) => (r.status === 'rejected' ? jobs[i][0] + ': ' + r.reason : null)).filter(Boolean);
+  if (failed.length) meadowAlert(['Meadow materials failed:'].concat(failed));
+  say(`materials: ${jobs.length - failed.length}/${jobs.length} ok`);
+  // the navigation layer only once custom materials work: they are refused in the editor's sandboxed overlay, where a
+  // full-screen input layer would block the viewport
+  if (!failed.length && jobs.length) {
+    meadowNavInput();
+    document.getElementById('meadow-input').style.pointerEvents = 'auto';
+    document.getElementById('meadow-help').style.display = 'block';
+    if (MEADOW_SUN.panel) meadowSunPanel();
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+{
+  "setting": "garden-city",
+  "sections": 7,
+  "behind": 1,
+  "length": 36,
+  "bendAmplitude": 14,
+  "laneWidth": 3.65,
+  "unitsPerMetre": 50,
+  "speedKmh": 76,
+  "cameraPush": 0.34,
+  "seed": 47,
+  "fogNear": 47,
+  "fogFar": 164,
+  "camera": { "eye": [-4.9, 1.35, -5.25], "aim": [7.0, 1.79, 0.35] },
+  "palette": {
+    "Asphalt": "#535159", "Markings": "#f0e3c5", "Limestone": "#e5d5bc",
+    "Ceramic": "#087976", "Steel": "#415865", "Glazing": "#8cc6cb",
+    "Facade": "#3b586c", "Window": "#6a96ac", "Alloy": "#a7b6b3",
+    "Bark": "#6a5036", "Foliage": "#39783b", "Canopy": "#88ac37",
+    "Amber": "#ffc348", "Screen": "#075563", "Luminous": "#66ebc4"
+  }
+}
